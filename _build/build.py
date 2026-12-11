@@ -1,17 +1,39 @@
 # -*- coding: utf-8 -*-
-"""Сборка курса IT & AI: IT-AI.txt + course/."""
+"""Сборка курса IT & AI, редакция 2.0.
+
+Источник истины — `_build/curriculum.json`. Сборщик:
+1. проверяет структуру и зависимости;
+2. собирает всё в промежуточный каталог `_build/.out`;
+3. проверяет результат;
+4. только потом атомарно заменяет `IT-AI.txt`, `README.md` и файлы `course/`.
+
+Служебный инструмент, а не учебная практика. Запуск:
+    python3 _build/build.py
+    python3 _build/build.py --check   # только проверка, без замены файлов
+"""
+import argparse
+import csv
 import json
+import os
 import re
+import shutil
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BUILD = Path(__file__).resolve().parent
-SOURCE = BUILD / "source"
+CURRICULUM_PATH = BUILD / "curriculum.json"
+BASELINE_PATH = BUILD / "source" / "baseline-734.json"
 OUT_DIR = ROOT / "course"
-TOTAL_EXPECTED = 734
+TMP = BUILD / ".out"
+MANIFEST = BUILD / "generated-manifest.json"
+EXPECTED_TOTAL = 798
+EXPECTED_OLD = 734
+LEVELS = {"БАЗА", "МЕХАНИЗМ", "УГЛУБЛЕНИЕ"}
 
-RANK = {"БАЗА": 0, "МЕХАНИЗМ": 1, "УГЛУБЛЕНИЕ": 2}
-LEVELS = "БАЗА|МЕХАНИЗМ|УГЛУБЛЕНИЕ"
+
+def fail(message):
+    raise SystemExit(f"ОШИБКА СБОРКИ: {message}")
 
 
 def plural_ru(n, one, few, many):
@@ -23,839 +45,218 @@ def plural_ru(n, one, few, many):
     return many
 
 
-def parse_questions(path):
-    result = []
-    for line in Path(path).read_text(encoding="utf-8").splitlines():
-        m = re.match(rf"^(\d+)•\[({LEVELS})\]\s*(.+)$", line.strip())
-        if m:
-            result.append((int(m.group(1)), m.group(2), m.group(3).strip()))
-    return result
+def parse_question_line(line):
+    return re.match(r"^(\d+)•\[(БАЗА|МЕХАНИЗМ|УГЛУБЛЕНИЕ)\]\s*(.+)$", line.strip())
 
 
-OLD = {n: (lvl, text) for n, lvl, text in parse_questions(SOURCE / "old-question-list.txt")}
-OLD.update({n: (lvl, text) for n, lvl, text in parse_questions(SOURCE / "old-block12.md")})
-NEW = json.loads((BUILD / "new_questions.json").read_text(encoding="utf-8"))
-NEW.update(json.loads((BUILD / "questions_part3.json").read_text(encoding="utf-8")))
+def load_inputs():
+    if not CURRICULUM_PATH.exists():
+        fail("нет _build/curriculum.json — сначала выполните миграцию")
+    data = json.loads(CURRICULUM_PATH.read_text(encoding="utf-8"))
+    baseline = json.loads(BASELINE_PATH.read_text(encoding="utf-8"))
 
-CHAPTERS = [
-    {
-        "title": "Linux и администрирование",
-        "file": "01-Linux.md",
-        "src": ("old", 1, 41),
-        "topics": [
-            "Linux против Unix, POSIX и философия «всё есть файл»",
-            "Файловая система, FHS, /proc и /sys",
-            "Права, пользователи, sudo, SUID/SGID/Sticky Bit",
-            "Процессы, сигналы, PID 1, лимиты ресурсов",
-            "systemd, journald, cron и таймеры",
-            "Пакеты, монтирование, LVM и диски",
-            "Диагностика: load average, iostat, lsof, dmesg",
-        ],
-        "goal": "Свободно жить в Linux-сервере: найти процесс, лог, диск и причину тормозов.",
-        "skills": [
-            "читать man и диагностировать по логам",
-            "управлять процессами и службами systemd",
-            "понимать права, inodes, лимиты и swap",
-        ],
-        "apply": "Найти лог упавшего inference-пода, убить зависший процесс, написать systemd-юнит для локального сервиса.",
-    },
-    {
-        "title": "Сети и сетевые протоколы",
-        "file": "02-Сети.md",
-        "src": ("old", 42, 79),
-        "topics": [
-            "OSI и TCP/IP, IP-адресация и CIDR",
-            "TCP/UDP, порты, handshake и состояния сокета",
-            "DNS, HTTP, TLS и WebSocket",
-            "ARP, routing, NAT, DHCP",
-            "Диагностика: ping, traceroute, dig, ss, tcpdump",
-            "Балансировка L4/L7, Proxy Protocol, MTU",
-            "VLAN, STP, OSPF/BGP, VPN, bonding",
-        ],
-        "goal": "Локализовать сетевую проблему по слоям, а не гадать.",
-        "skills": [
-            "считать подсети и читать таблицу маршрутов",
-            "объяснять путь пакета и работу DNS/TLS",
-            "диагностировать refused/timeout/MTU/conntrack",
-        ],
-        "apply": "Понять, почему агент не достучался до MCP-сервера или почему latency RAG выросла из-за DNS.",
-    },
-    {
-        "title": "Git, GitLab и VS Code",
-        "file": "03-Git-и-VS-Code.md",
-        "src": ("old", 143, 168),
-        "topics": [
-            "Репозиторий, коммиты и объекты Git",
-            "Ветки, merge, rebase, конфликты",
-            "reset, revert, stash, cherry-pick, reflog",
-            "Remote, SSH-ключи и безопасный доступ",
-            "Hooks, LFS, submodules и worktree",
-            "Trunk-based development и Git Flow",
-            "VS Code: сравнение файлов, blame и автосохранение",
-        ],
-        "goal": "Вести историю так, чтобы её можно было откатить и объяснить.",
-        "skills": [
-            "безопасно разрешать конфликты и откатывать изменения",
-            "работать с remote по SSH",
-            "версионировать не только код, но и конфиги с промптами",
-        ],
-        "apply": "Хранить промпты и конфиги инфраструктуры в Git и откатывать неудачный «деплой промпта».",
-    },
-    {
-        "title": "Docker и контейнеризация",
-        "file": "04-Docker.md",
-        "src": ("old", 80, 106),
-        "topics": [
-            "Контейнер против виртуальной машины",
-            "Dockerfile, образ, контейнер и слои Overlay2",
-            "Compose, сети и volumes",
-            "CMD/ENTRYPOINT, COPY/ADD, кэш сборки",
-            "Multi-stage, Alpine, .dockerignore",
-            "Логи, лимиты ресурсов и траблшутинг",
-            "Namespaces, cgroups, рантаймы и безопасность",
-        ],
-        "goal": "Собирать компактные и безопасные образы и объяснять, что под капотом.",
-        "skills": [
-            "писать Dockerfile с кэшем и multi-stage",
-            "дебажить контейнер по логам, inspect и stats",
-            "понимать namespaces/cgroups и exit code 137",
-        ],
-        "apply": "Собрать компактный образ с vLLM или Ollama, не таща в прод лишние зависимости.",
-    },
-    {
-        "title": "Kubernetes",
-        "file": "05-Kubernetes.md",
-        "src": ("old", 271, 307),
-        "topics": [
-            "Архитектура Control Plane и worker nodes",
-            "Pod, Deployment, ReplicaSet, StatefulSet, DaemonSet",
-            "Service, Ingress, CoreDNS и CNI",
-            "ConfigMap, Secret, PV/PVC/StorageClass",
-            "Probes, requests/limits и QoS",
-            "Scheduling, RBAC, HPA/PDB, NetworkPolicy",
-            "Отладка подов и обслуживание кластера",
-        ],
-        "goal": "Разворачивать и отлаживать сервисы в кластере без паники.",
-        "skills": [
-            "читать describe/logs/events и ставить диагноз",
-            "объяснять путь трафика от Ingress до пода",
-            "понимать requests/limits и причины Pending/OOMKilled",
-        ],
-        "apply": "Развернуть Ollama или vLLM в поде, пробросить порт и смотреть логи через kubectl.",
-    },
-    {
-        "title": "Инфраструктура как код: Ansible и Terraform",
-        "file": "06-IaC-Ansible-Terraform.md",
-        "src": ("old", 224, 249),
-        "topics": [
-            "IaC, декларативный и императивный подход",
-            "Ansible: inventory, playbook, task, module, facts",
-            "Идемпотентность, роли и Galaxy",
-            "Vault, async, pipelining и Mitogen",
-            "Terraform: init/plan/apply/destroy",
-            "State, remote backend, locking, import",
-            "Модули, count/for_each, lifecycle и связка с Ansible",
-        ],
-        "goal": "Описывать инфраструктуру кодом и не терять состояние.",
-        "skills": [
-            "писать идемпотентные плейбуки и роли",
-            "объяснять plan и опасные destroy/create изменения",
-            "работать с remote state и блокировками",
-        ],
-        "apply": "Описать GPU-ноды, VPC и S3 для моделей модулем Terraform, а настройку — ролью Ansible.",
-    },
-    {
-        "title": "Облако",
-        "file": "07-Облако.md",
-        "src": ("old", 330, 339),
-        "topics": [
-            "IaaS, PaaS, SaaS и модели ответственности",
-            "Регионы, зоны доступности и отказоустойчивость",
-            "VPC, подсети, route tables, NAT",
-            "Security Group и NACL",
-            "IAM, роли и least privilege",
-            "S3 против блочного диска",
-            "Балансировщики, autoscaling, managed-сервисы, spot",
-        ],
-        "goal": "Понимать, за что платишь в облаке и где проходит граница ответственности.",
-        "skills": [
-            "проектировать VPC и доступы по least privilege",
-            "выбирать между managed и self-hosted",
-            "строить архитектуру, устойчивую к отзыву spot-инстанса",
-        ],
-        "apply": "Настроить роль для пода, который читает секреты, но не может их менять.",
-    },
-    {
-        "title": "CI/CD: GitLab и GitHub Actions",
-        "file": "08-CI-CD-GitLab-GitHub.md",
-        "src": ("old", 107, 132),
-        "topics": [
-            "Анатомия .gitlab-ci.yml: stages, jobs, script",
-            "Runners, executors и config.toml",
-            "Cache против artifacts",
-            "Переменные: Variable и File, masked/protected",
-            "include, extends, rules, needs и parallel:matrix",
-            "Docker-сборка в CI: DinD и socket binding",
-            "Registry, cleanup, environments и rollback",
-            "GitHub Actions: workflow_dispatch и pull_request_target",
-        ],
-        "goal": "Строить пайплайны, которые быстро собирают, безопасно деплоят и не жгут минуты.",
-        "skills": [
-            "объяснять DAG и ускорять пайплайн через needs",
-            "защищать секреты и не допускать RCE через форки",
-            "выбирать безопасный способ сборки образов",
-        ],
-        "apply": "Пайплайн, который при пуше собирает образ, гоняет eval промпта и деплоит в staging.",
-    },
-    {
-        "title": "Базы данных, брокеры и кэширование",
-        "file": "09-БД-брокеры-кэш.md",
-        "src": ("old", 169, 223),
-        "topics": [
-            "SQL/NoSQL, ACID и CAP, CRUD",
-            "Индексы, EXPLAIN и медленные запросы",
-            "Пул коннектов и PgBouncer",
-            "Бэкапы, PITR, репликация и шардинг",
-            "MVCC, VACUUM, bloat, WAL и pg_wal",
-            "Память PostgreSQL: shared_buffers и work_mem",
-            "Redis: типы, персистентность, eviction, кластер",
-            "Очереди: RabbitMQ против Kafka, ACK, DLX",
-        ],
-        "goal": "Не бояться базы: понимать, где тормозит, что бэкапить и как не потерять данные.",
-        "skills": [
-            "читать EXPLAIN и находить узкое место",
-            "объяснять WAL, VACUUM и репликацию",
-            "выбирать кэш и брокер под задачу",
-        ],
-        "apply": "Поднять pgvector рядом с приложением и не убить базу пулом соединений.",
-    },
-    {
-        "title": "Мониторинг и observability",
-        "file": "10-Мониторинг.md",
-        "src": ("old", 250, 270),
-        "topics": [
-            "Мониторинг против observability, три столпа",
-            "Prometheus: pull, exporters, TSDB",
-            "PromQL: rate, irate, sum by, range vector",
-            "Alertmanager: дедупликация, silence, inhibition",
-            "Grafana и dashboards as code",
-            "Логи: ELK/EFK против PLG",
-            "Трейсы, OpenTelemetry, Thanos и SLO-алерты",
-        ],
-        "goal": "Понимать, что происходит в системе, до того как позвонит пользователь.",
-        "skills": [
-            "писать PromQL и объяснять High Cardinality",
-            "строить алерты без шума",
-            "связывать метрики, логи и трейсы в одну картину",
-        ],
-        "apply": "Обернуть вызовы LLM в трейсы и увидеть, какой шаг агента самый дорогой и медленный.",
-    },
-    {
-        "title": "Декларативный CD и GitOps",
-        "file": "11-GitOps.md",
-        "src": ("old", 133, 142),
-        "topics": [
-            "GitOps и single source of truth",
-            "Push против pull-модели деплоя",
-            "ArgoCD против Flux",
-            "Helm против Kustomize",
-            "Reconciliation loop и configuration drift",
-            "Sync waves и hooks, App-of-Apps",
-            "Секреты в GitOps и прогрессивный деплой",
-        ],
-        "goal": "Деплоить через Git так, чтобы кластер сам приводил себя к нужному состоянию.",
-        "skills": [
-            "объяснять pull-модель и её безопасность",
-            "читать diff в ArgoCD и чинить drift",
-            "выбирать Helm или Kustomize под задачу",
-        ],
-        "apply": "Держать манифесты inference-сервиса в Git и катить их через ArgoCD.",
-    },
-    {
-        "title": "Философия DevOps, SRE и методологии",
-        "file": "12-Философия-DevOps.md",
-        "src": ("old", 308, 329),
-        "topics": [
-            "CALMS и Infinity Loop",
-            "DORA-метрики",
-            "SLI, SLO, SLA и error budget",
-            "Postmortem, runbook и incident management",
-            "USE и RED, four golden signals",
-            "Toil, on-call и capacity planning",
-            "Platform engineering, supply chain security, FinOps, feature flags",
-        ],
-        "goal": "Говорить на языке бизнеса и надёжности, а не только команд.",
-        "skills": [
-            "объяснять SLO и error budget на примере",
-            "строить blameless postmortem",
-            "отличать DevOps, SRE и platform engineering",
-        ],
-        "apply": "Защитить решение «катить или не катить» арифметикой error budget.",
-    },
-    {
-        "title": "Python, Bash и практические сценарии",
-        "file": "13-Python-Bash-сценарии.md",
-        "src": ("mix13",),
-        "topics": [
-            "Python: структуры данных, функции, исключения",
-            "venv, pip, uv и управление зависимостями",
-            "Файлы, subprocess, HTTP и конфиги",
-            "Pydantic, logging и pytest",
-            "Async, типизация, FastAPI и упаковка CLI",
-            "Bash: set -euo pipefail, кавычки, циклы, trap",
-            "Сценарии траблшутинга: сайт, диск, деплой",
-        ],
-        "goal": "Писать код и скрипты, которыми можно автоматизировать инфраструктуру и AI-сервисы.",
-        "skills": [
-            "писать надёжный bash и не молчать об ошибках",
-            "вызывать API и внешние команды из Python",
-            "оборачивать логику в сервис и тесты",
-        ],
-        "apply": "Скрипт, который собирает метрики с inference-сервера и отправляет их в мониторинг.",
-    },
-    {
-        "title": "LLM-инженерия",
-        "file": "14-LLM-инженерия.md",
-        "src": ("new", "14"),
-        "topics": [
-            "Как модель генерирует текст: токены и вероятности",
-            "Контекстное окно и параметры генерации",
-            "Роли сообщений и стриминг",
-            "Провайдеры, OpenAI-совместимый API и LiteLLM",
-            "Промпт-инжиниринг: что такое промпт и как он работает",
-            "Context engineering: что такое контекст и как им управлять",
-            "Structured output: JSON mode, Pydantic, Instructor",
-            "Галлюцинации, seed, лимиты и кэширование",
-            "Fine-tuning против RAG, выбор модели",
-            "Трансформер, KV-cache, батчинг, квантизация",
-        ],
-        "goal": "Обращаться с моделью как с управляемым сервисом: знать цену, задержки и ограничения.",
-        "skills": [
-            "считать токены и стоимость запроса",
-            "получать валидируемый JSON вместо текста",
-            "выбирать модель и режим под задачу",
-        ],
-        "apply": "Посчитать стоимость агента на 1000 запросов и понять, где сократить контекст.",
-        "artifact": "Отчёт «стоимость и latency 1000 запросов»: токены, модель, что сокращено в контексте.",
-    },
-    {
-        "title": "Оценка качества LLM",
-        "file": "15-Evaluation.md",
-        "src": ("new", "15"),
-        "topics": [
-            "Зачем eval и почему автотесты не работают",
-            "Golden set и rubric",
-            "Метрики: exact match, similarity, LLM-as-judge",
-            "promptfoo, Ragas и DeepEval",
-            "Eval в CI/CD и порог качества",
-            "Оценка RAG и агентов",
-            "Синтетика, статистика, дрейф и human-in-the-loop",
-        ],
-        "goal": "Измерять качество LLM-системы, а не верить на слово.",
-        "skills": [
-            "собрать golden set по своему домену",
-            "прогнать сравнение промптов и моделей",
-            "встроить eval в пайплайн и поймать регрессию",
-        ],
-        "apply": "Гонять golden set при каждом изменении промпта или модели и блокировать деградацию.",
-        "artifact": "Golden set на 50 вопросов в git + CI-джоба, падающая при просадке больше 5%.",
-    },
-    {
-        "title": "RAG",
-        "file": "16-RAG.md",
-        "src": ("new", "16"),
-        "topics": [
-            "Зачем RAG и как устроен пайплайн",
-            "Эмбеддинги и векторные БД",
-            "Чанкинг и overlap",
-            "Qdrant, pgvector, Chroma и FAISS",
-            "Метрики близости, HNSW и IVF",
-            "Гибридный поиск и reranking",
-            "Метаданные, multi-tenancy и права",
-            "LlamaIndex, обновление индекса и agentic RAG",
-            "Продвинутый чанкинг, GraphRAG и масштаб",
-        ],
-        "goal": "Превратить модель в эксперта по внутренним документам и уметь это измерить.",
-        "skills": [
-            "собрать RAG руками и через фреймворк",
-            "объяснить, где теряется качество: chunking или retrieval",
-            "защитить индекс от отравления и утечек",
-        ],
-        "apply": "Поднять Qdrant в Docker, загрузить документацию проекта и измерить context recall.",
-        "artifact": "RAG-бот по своей документации + замер context recall и faithfulness до и после смены chunking.",
-    },
-    {
-        "title": "MCP и агенты",
-        "file": "17-MCP-и-агенты.md",
-        "src": ("new", "17"),
-        "topics": [
-            "Tool calling и MCP: зачем стандарт",
-            "Клиент, сервер и transports",
-            "Агентский цикл и LangGraph",
-            "Готовые MCP-серверы: K8s, Docker, Prometheus",
-            "Ошибки инструментов, память и циклы",
-            "Human-in-the-loop и sandboxing",
-            "Мультиагенты, A2A и наблюдаемость",
-            "A2A: протокол «агент — агент» и его отличия от MCP",
-            "Безопасность, права, идемпотентность, прод",
-        ],
-        "goal": "Дать модели руки и не дать ей сломать прод.",
-        "skills": [
-            "написать MCP-сервер и подключить его к агенту",
-            "строить граф агента с fallback и лимитами",
-            "объяснять approval-gate и least privilege",
-        ],
-        "apply": "Агент, который по запросу «почему упал под» вызывает MCP-инструмент, читает логи и делает RCA.",
-        "artifact": "MCP-сервер в git + агент с approval-gate, который читает логи и делает RCA.",
-    },
-    {
-        "title": "Harness-инжиниринг",
-        "file": "18-Harness-инжиниринг.md",
-        "src": ("new", "18"),
-        "topics": [
-            "Что такое harness и harness engineering",
-            "Harness против фреймворка и модели",
-            "Компоненты: prompt, tools, контекст, цикл, память",
-            "Права, sandbox и approvals",
-            "Ошибки, лимиты, checkpoint и resume",
-            "Телеметрия и тестирование harness",
-            "Coding-агенты: Claude Code, Codex, Cursor",
-            "Безопасность и антипаттерны",
-        ],
-        "goal": "Собрать надёжную обвязку вокруг модели, а не просто «хороший промпт».",
-        "skills": [
-            "объяснять, из чего состоит harness и зачем каждый компонент",
-            "проектировать инструменты, контекст и лимиты",
-            "тестировать и трассировать агента",
-        ],
-        "apply": "Собрать harness для агента, который читает логи и предлагает фикс, с sandbox и approval-gate.",
-        "artifact": "Harness с sandbox, лимитами и трейсом: виден каждый шаг, tool call и стоимость.",
-    },
-    {
-        "title": "Разработка больших проектов с ИИ",
-        "file": "19-AI-проекты.md",
-        "src": ("new", "19"),
-        "topics": [
-            "Spec-driven development и постановка задачи",
-            "AGENTS.md, CLAUDE.md и контекст репозитория",
-            "Декомпозиция, plan/act/review",
-            "Параллельные агенты и git worktree",
-            "Тесты, CI и code review сгенерированного кода",
-            "Память проекта, ADR и безопасность",
-            "Стоимость, метрики и мультиагентность",
-            "Кейс: от идеи до деплоя с ИИ",
-        ],
-        "goal": "Вести большой проект с ИИ так, чтобы он не разваливался от скорости изменений.",
-        "skills": [
-            "писать спеку и критерии готовности",
-            "декомпозировать работу и проверять результат",
-            "держать контекст проекта и не сливать секреты",
-        ],
-        "apply": "Провести фичу через пайплайн «спека → задачи → код → тесты → ревью → деплой» с ИИ.",
-        "artifact": "Спека, задачи и ревью-чеклист в репозитории: фича прошла путь до деплоя с ИИ.",
-    },
-    {
-        "title": "Локальный хостинг и GPU",
-        "file": "20-Local-GPU.md",
-        "src": ("new", "20"),
-        "topics": [
-            "Зачем локальный хостинг и когда он проигрывает API",
-            "Ollama, LM Studio, GGUF и llama.cpp",
-            "Требования к VRAM и пропускной способности",
-            "vLLM, TGI, SGLang и PagedAttention",
-            "vLLM в Docker и Kubernetes",
-            "GPU Operator, MIG и time-slicing",
-            "Spot-инстансы и model registry",
-            "DCGM, TTFT, tensor parallelism и экономика GPU",
-        ],
-        "goal": "Поднять модель на своём железе и не разорить компанию.",
-        "skills": [
-            "объяснять, что даёт PagedAttention и continuous batching",
-            "запросить GPU в K8s и проверить, что она не простаивает",
-            "считать cost per 1M токенов",
-        ],
-        "apply": "Задеплоить vLLM в Kubernetes и сравнить latency и throughput с Ollama на одной модели.",
-        "artifact": "Сравнение vLLM и Ollama на одной модели: latency p95, throughput и cost per 1M токенов.",
-    },
-    {
-        "title": "LLM Observability и AIOps",
-        "file": "21-LLM-Observability-AIOps.md",
-        "src": ("new", "21"),
-        "topics": [
-            "Чем LLM observability отличается от обычной",
-            "Трейсы, spans и путь одного запроса",
-            "Логирование промптов, PII и секреты",
-            "Метрики: TTFT, latency, tokens/s, cost",
-            "Langfuse, LangSmith и Phoenix",
-            "Дашборды, алерты и обратная связь",
-            "Галлюцинации, RCA-агенты и атрибуция стоимости",
-        ],
-        "goal": "Видеть, что делает LLM-система в проде, и находить дорогие и медленные шаги.",
-        "skills": [
-            "строить трейс запроса и агента",
-            "настраивать алерты на стоимость и деградацию",
-            "объяснять, как работает AIOps-агент",
-        ],
-        "apply": "Обернуть все вызовы LLM в Langfuse и найти самый дорогой шаг агента.",
-        "artifact": "Self-hosted Langfuse + дашборд (p95, стоимость, ошибки по моделям) и алерт на рост стоимости.",
-    },
-    {
-        "title": "AI Security",
-        "file": "22-AI-Security.md",
-        "src": ("new", "22"),
-        "topics": [
-            "Новые поверхности атаки в AI",
-            "Prompt injection: direct и indirect",
-            "Недоверие к выводу модели",
-            "Jailbreak и защита системного промпта",
-            "PII, DLP и guardrails",
-            "Безопасность RAG и агентов",
-            "Аудит, GDPR, supply chain и red teaming",
-        ],
-        "goal": "Не допустить, чтобы модель или агент стали дырой в безопасности.",
-        "skills": [
-            "объяснять indirect prompt injection через документы",
-            "ставить guardrails и least privilege",
-            "проводить red teaming LLM-приложения",
-        ],
-        "apply": "Добавить input-guardrail против инъекций и аудит-лог всех действий агента.",
-        "artifact": "Input-guardrail + отчёт red team на 20 инъекций + аудит-лог действий агента.",
-    },
-    {
-        "title": "AI FinOps",
-        "file": "23-AI-FinOps.md",
-        "src": ("new", "23"),
-        "topics": [
-            "Из чего складывается стоимость LLM",
-            "Cost per request, user и tenant",
-            "Model routing и fallback",
-            "Кэш, batch API и prompt caching",
-            "Бюджеты, quotas и алерты",
-            "Оптимизация промптов в деньгах",
-            "GPU против API и chargeback",
-        ],
-        "goal": "Сделать AI-нагрузку предсказуемой по деньгам.",
-        "skills": [
-            "считать unit-экономику LLM-фичи",
-            "настраивать routing и лимиты",
-            "объяснять, когда локальный GPU дешевле API",
-        ],
-        "apply": "Настроить routing: простые запросы — на дешёвую локальную модель, сложные — на дорогую облачную.",
-        "artifact": "Отчёт «стоимость на 1000 запросов до/после» с routing и semantic cache.",
-    },
-    {
-        "title": "Production-слой LLM",
-        "file": "24-Production-слой.md",
-        "src": ("new", "24"),
-        "topics": [
-            "Четыре слоя production-контура",
-            "Путь запроса и точки контроля",
-            "Release gate и датасет из прода",
-            "Latency budget и semantic cache",
-            "Guardrails как архитектура",
-            "Injection в проде и runbook",
-            "Цена контроля и сэмплирование",
-        ],
-        "goal": "Соединить eval, observability, guardrails и деньги в один работающий контур.",
-        "skills": [
-            "связать eval, трейсы и guardrails в правило «катить или не катить»",
-            "разложить latency и стоимость по шагам запроса",
-            "действовать по runbook при деградации, инъекции и росте счёта",
-        ],
-        "apply": "Замкнуть все четыре слоя на одном RAG-боте и защитить артефакты перед собой же.",
-        "artifact": "Сквозной проект из пяти артефактов: репозиторий, CI-порог, Langfuse-дашборд, guardrail с red-team отчётом, cost-отчёт.",
-    },
-    {
-        "title": "IT-фундамент: пробелы",
-        "file": "25-IT-фундамент.md",
-        "src": ("new", "25"),
-        "topics": [
-            "Компьютерная архитектура и иерархия памяти",
-            "Операционная система: процессы, память, ввод-вывод",
-            "Серверное железо, RAID и хранение",
-            "Виртуализация и гипервизоры",
-            "Распределённые системы и частичные отказы",
-            "API, идемпотентность и контракты",
-            "Базовая модель угроз и границы доверия",
-        ],
-        "goal": "Закрыть пробелы между администрированием и инженерией: понимать железо, ОС, хранение, распределённые системы и API.",
-        "skills": [
-            "объяснять путь данных от процессора до диска и сети",
-            "выбирать тип хранения, виртуализации и API под задачу",
-            "видеть границы доверия и точки отказа в сервисе",
-        ],
-        "apply": "Разобрать, почему сервис тормозит на уровне памяти, диска или сети, и где проходит граница доверия.",
-        "artifact": "Схема одного запроса: процессор → память → диск → сеть, с точками отказа.",
-    },
-    {
-        "title": "AI Fundamentals I: история и классические методы",
-        "file": "26-AI-Fundamentals-I.md",
-        "src": ("new", "26"),
-        "topics": [
-            "История AI и символьный подход",
-            "Экспертные системы и базы знаний",
-            "Классическое машинное обучение",
-            "Обучение с учителем, без учителя и с подкреплением",
-            "Математика и статистика по требованию",
-            "Функции потерь, переобучение и метрики",
-            "Причинность, смещения и ограничения",
-        ],
-        "goal": "Понять, откуда взялся AI, как работает классическое ML и какие ограничения не исчезают с ростом моделей.",
-        "skills": [
-            "отличать AI, ML и глубокое обучение",
-            "объяснять bias/variance, метрики и утечки данных",
-            "распознавать причинные ошибки и ограничения выборки",
-        ],
-        "apply": "Выбрать простую модель для табличной задачи и защитить метрику перед бизнесом.",
-        "artifact": "Мини-отчёт: задача, baseline, метрика, разбиение данных, ограничения.",
-    },
-    {
-        "title": "AI Fundamentals II: глубокое обучение и архитектуры",
-        "file": "27-AI-Fundamentals-II.md",
-        "src": ("new", "27"),
-        "topics": [
-            "Нейрон, сеть и обратное распространение",
-            "CNN, RNN, LSTM и Transformer",
-            "Эмбеддинги и представления",
-            "NLP, компьютерное зрение и мультимодальность",
-            "Генеративные модели и диффузия",
-            "Обучение с подкреплением и RLHF",
-            "Архитектурные альтернативы Transformer",
-        ],
-        "goal": "Понять, как устроены нейросети и современные архитектуры, не сводя AI к языковым моделям.",
-        "skills": [
-            "объяснять backprop, attention и tokenizer",
-            "отличать CNN, RNN и Transformer по механике",
-            "понимать генерацию, RL и RLHF на уровне идей",
-        ],
-        "apply": "Объяснить, почему Transformer стал основой LLM и где его ограничения.",
-        "artifact": "Схема Transformer: токены → attention → выход, с узкими местами.",
-    },
-    {
-        "title": "ML Engineering: обучение, адаптация, оценка",
-        "file": "28-ML-Engineering.md",
-        "src": ("new", "28"),
-        "topics": [
-            "Жизненный цикл ML-модели и подготовка данных",
-            "Функции потерь и оптимизаторы",
-            "Pre-training, fine-tuning и post-training",
-            "LoRA, дистилляция и квантование",
-            "Разбиение данных, утечки и метрики",
-            "Распределённое обучение и mixed precision",
-            "Воспроизводимость и ablation study",
-        ],
-        "goal": "Научиться обучать, адаптировать и проверять модель так, чтобы результат можно было повторить.",
-        "skills": [
-            "выбирать разбиение данных и метрики под задачу",
-            "объяснять fine-tuning, LoRA и квантование",
-            "планировать воспроизводимый эксперимент",
-        ],
-        "apply": "Сравнить baseline и fine-tuned модель на честном разбиении и объяснить, что улучшилось.",
-        "artifact": "Карточка эксперимента: данные, модель, гиперпараметры, метрики, ограничения.",
-    },
-    {
-        "title": "AI Infrastructure I: железо и кластеры",
-        "file": "29-AI-Infrastructure-I.md",
-        "src": ("new", "29"),
-        "topics": [
-            "CPU, GPU, TPU, NPU и ускорители",
-            "VRAM, HBM и иерархия памяти",
-            "CUDA, ROCm, Metal и программный стек",
-            "AI-серверы, NVLink и PCIe",
-            "Кластеры, RDMA и топология сети",
-            "NUMA, энергопотребление и стоимость",
-            "Планирование ёмкости и MIG",
-        ],
-        "goal": "Понять, из чего состоит AI-кластер и почему производительность упирается в память, сеть и топологию.",
-        "skills": [
-            "оценивать, поместится ли модель в VRAM",
-            "объяснять NVLink, RDMA и топологию кластера",
-            "планировать ёмкость и стоимость GPU-ресурсов",
-        ],
-        "apply": "Посчитать, поместится ли модель в GPU и где будет узкое место.",
-        "artifact": "Расчёт VRAM и стоимости для одной модели на одном сервере.",
-    },
-    {
-        "title": "AI Infrastructure II: инференс и оптимизация",
-        "file": "30-AI-Infrastructure-II.md",
-        "src": ("new", "30"),
-        "topics": [
-            "Инференс, TTFT и TPOT",
-            "Батчинг, KV-кэш и PagedAttention",
-            "Prefill, decode и tensor parallel",
-            "Speculative decoding и выбор движка",
-            "Latency budget, prefix cache и chunked prefill",
-            "Автоскейлинг и multi-LoRA",
-            "Качество после квантизации",
-        ],
-        "goal": "Понять, как LLM обслуживает запросы и какие компромиссы определяют latency и throughput.",
-        "skills": [
-            "объяснять TTFT, TPOT и KV-кэш",
-            "выбирать движок, батчинг и параллелизм",
-            "строить latency budget и метрики автоскейлинга",
-        ],
-        "apply": "Сравнить два режима инференса по latency и throughput на одном workload.",
-        "artifact": "Latency budget одного запроса с замерами по этапам.",
-    },
-    {
-        "title": "MLOps / LLMOps: жизненный цикл и платформа",
-        "file": "31-MLOps-LLMOps.md",
-        "src": ("new", "31"),
-        "topics": [
-            "Жизненный цикл модели, registry и serving",
-            "Drift, release gate и мониторинг",
-            "CI/CD, canary и A/B для моделей",
-            "Версионирование промптов и конфигов",
-            "Ресурсы GPU, квоты и multi-tenancy",
-            "Надёжность, incident management и runbook",
-            "AI Platform Engineering и стоимость",
-        ],
-        "goal": "Связать модель, данные, релиз и эксплуатацию в воспроизводимый процесс.",
-        "skills": [
-            "строить release gate и политику релизов",
-            "версионировать модель, промпт и конфиг",
-            "выбирать метрики, runbook и способ отката",
-        ],
-        "apply": "Собрать контур: обучение → registry → canary → мониторинг → откат.",
-        "artifact": "Схема lifecycle с точками версионирования и отката.",
-    },
-    {
-        "title": "AI Research & Technology: методы и границы",
-        "file": "32-AI-Research.md",
-        "src": ("new", "32"),
-        "topics": [
-            "Как читать статьи и оценивать публикации",
-            "Benchmarks, contamination и воспроизводимость",
-            "Reasoning, test-time compute и интерпретируемость",
-            "World Models, робототехника и нейросимвольные системы",
-            "Нейроинтерфейсы, квантовые вычисления и пределы",
-            "AGI как исследовательская цель",
-            "Личный исследовательский маршрут",
-        ],
-        "goal": "Научиться читать исследования и отличать проверенный результат от заявления.",
-        "skills": [
-            "разбирать статью по частям и задавать вопросы",
-            "оценивать benchmark, baselines и ограничения",
-            "строить личный маршрут чтения и проверки",
-        ],
-        "apply": "Сделать краткий разбор одной статьи: вопрос, метод, результат, ограничения.",
-        "artifact": "Разбор статьи и список вопросов к ней.",
-    },
-    {
-        "title": "Career Guide: профессии и переходы",
-        "file": "33-Career.md",
-        "src": ("new", "33"),
-        "topics": [
-            "Профессии IT и AI и их задачи",
-            "Общие компетенции и различия ролей",
-            "Типы компаний и карьерные траектории",
-            "Как читать вакансии и требования",
-            "Специализация против общего профиля",
-            "Портфолио и проверяемый план",
-            "Выбор работодателя и критерии остановки",
-        ],
-        "goal": "Выбрать направление по задачам, а не по титулу, и построить проверяемый план перехода.",
-        "skills": [
-            "читать вакансии и сравнивать роли по задачам",
-            "строить портфолио под выбранную роль",
-            "составлять план на 6–12 месяцев",
-        ],
-        "apply": "Сравнить две роли по задачам и составить план на 6 месяцев.",
-        "artifact": "Карта: текущие навыки → целевая роль → 3 проверяемых шага.",
-    },
-]
+    chapters = data.get("chapters", [])
+    if not chapters:
+        fail("в curriculum.json нет глав")
 
-
-def source_items(src):
-    kind = src[0]
-    if kind == "old":
-        _, lo, hi = src
-        return [(OLD[n][0], OLD[n][1]) for n in range(lo, hi + 1)]
-    if kind == "new":
-        return [(lvl, text) for lvl, text in NEW[src[1]]]
-    if kind == "mix13":
-        items = [(lvl, text) for lvl, text in NEW["13"]]
-        items += [(OLD[n][0], OLD[n][1]) for n in range(340, 346)]
-        items += [(OLD[n][0], OLD[n][1]) for n in range(346, 350)]
-        items.sort(key=lambda x: RANK[x[0]])
-        return items
-    raise ValueError(src)
-
-
-def build():
+    # Номера назначаются по порядку, а не читаются из файла.
     number = 1
-    for chapter in CHAPTERS:
-        items = source_items(chapter["src"])
-        chapter["items"] = []
-        for lvl, text in items:
-            chapter["items"].append((number, lvl, text))
+    old_origin = {}
+    seen_keys = set()
+    chapter_numbers = {}
+    for chapter_index, chapter in enumerate(chapters, start=1):
+        chapter_numbers[chapter_index] = chapter
+        for q in chapter.get("questions", []):
+            q["number"] = number
             number += 1
+            key = q.get("key")
+            if not key:
+                fail(f"вопрос без key в главе {chapter.get('file')}")
+            if key in seen_keys:
+                fail(f"повтор key: {key}")
+            seen_keys.add(key)
+            if q.get("level") not in LEVELS:
+                fail(f"{key}: неверный уровень {q.get('level')!r}")
+            if not q.get("text", "").strip():
+                fail(f"{key}: пустой текст")
+            origin = q.get("origin", "")
+            if origin.startswith("old:"):
+                old_n = int(origin.split(":")[1])
+                old_origin.setdefault(old_n, []).append(q)
+            elif origin.startswith("split:"):
+                old_n = int(origin.split(":")[1])
+                old_origin.setdefault(old_n, []).append(q)
     total = number - 1
-    if total != TOTAL_EXPECTED:
-        raise SystemExit(f"Ожидалось {TOTAL_EXPECTED} вопросов, получилось {total}")
-    ch_word = plural_ru(len(CHAPTERS), "глава", "главы", "глав")
-    q_word = plural_ru(total, "вопрос", "вопроса", "вопросов")
 
-    # --- IT-AI.txt ---
+    if total != EXPECTED_TOTAL or data.get("total_expected") != EXPECTED_TOTAL:
+        fail(f"ожидалось {EXPECTED_TOTAL} вопросов, получилось {total}")
+    if len(old_origin) != EXPECTED_OLD:
+        fail(f"ожидалось {EXPECTED_OLD} старых ID, получилось {len(old_origin)}")
+    missing = sorted(set(range(1, EXPECTED_OLD + 1)) - set(old_origin))
+    if missing:
+        fail(f"потеряны старые вопросы: {missing}")
+
+    return data, baseline, chapters, total
+
+
+def resolve_old_texts(chapters, baseline):
+    old_text = {}
+    for chapter in baseline["chapters"]:
+        for q in chapter["questions"]:
+            old_text[q["number"]] = q["text"]
+
+    for chapter in chapters:
+        for q in chapter["questions"]:
+            origin = q.get("origin", "")
+            if not origin.startswith("old:"):
+                continue
+            old_n = int(origin.split(":")[1])
+            if old_n not in old_text:
+                fail(f"нет baseline для старого вопроса {old_n}")
+            # Переформулировки и разделения разрешены, случайные правки — нет.
+            if q["text"] != old_text[old_n] and q.get("relation") not in {"rewritten", "split"}:
+                fail(f"старый вопрос {old_n} изменён без статуса rewritten/split")
+
+
+def validate_dependencies(chapters):
+    # Номера уже назначены. Каждая зависимость должна быть строго раньше.
+    for chapter in chapters:
+        for q in chapter["questions"]:
+            for req in q.get("requires", []):
+                if req >= q["number"]:
+                    fail(f"{q['key']} (№{q['number']}) требует №{req} — это не раньше")
+    # Главы-предпосылки должны быть строго раньше.
+    for index, chapter in enumerate(chapters, start=1):
+        for req in chapter.get("requires_chapters", []):
+            if not isinstance(req, int) or req < 1 or req >= index:
+                fail(f"{chapter['file']}: неверная предпосылка главы {req!r}")
+
+
+def chapter_ranges(chapters):
+    ranges = []
+    for index, chapter in enumerate(chapters, start=1):
+        qs = chapter["questions"]
+        ranges.append((index, chapter, qs[0]["number"], qs[-1]["number"]))
+    return ranges
+
+
+def course_toc(chapters):
+    lines = ["| Глава | Название | Вопросы | Кол-во |", "|---|---|---|---|"]
+    for index, chapter, first, last in chapter_ranges(chapters):
+        lines.append(f"| {index} | {chapter['title']} | {first}–{last} | {last - first + 1} |")
+    return "\n".join(lines)
+
+
+def chapter_ref(index, chapters):
+    chapter, first, last = None, None, None
+    for i, ch, a, b in chapter_ranges(chapters):
+        if i == index:
+            chapter, first, last = ch, a, b
+            break
+    if chapter is None:
+        return f"глава {index}"
+    return f"глава {index} «{chapter['title']}» (№{first}–{last})"
+
+
+def source_block(chapter, check_date):
+    sources = chapter.get("sources") or []
+    if not sources:
+        return []
+    lines = [f"**Источники и дата проверки:** {check_date}."]
+    for source in sources:
+        lines.append(f"- {source}")
+    return lines
+
+
+def chapter_header(index, chapter, chapters, total, check_date):
+    first = chapter["questions"][0]["number"]
+    last = chapter["questions"][-1]["number"]
+    reqs = chapter.get("requires_chapters") or []
+    if reqs:
+        req_text = "; ".join(chapter_ref(r, chapters) for r in reqs)
+    else:
+        req_text = "начало курса, строгих предпосылок нет"
+    continued = []
+    for i, ch in enumerate(chapters, start=1):
+        if index in (ch.get("requires_chapters") or []):
+            continued.append(chapter_ref(i, chapters))
+    cont_text = "; ".join(continued) if continued else "эта глава пока ни для чего не обязательна"
+
+    lines = [
+        f"# Глава {index}. {chapter['title']}\n\n",
+        f"> Курс IT & AI, редакция 2.0. Вопросы {first}–{last} из {total}.\n",
+        "> Нумерация сквозная. Порядок задан зависимостями; уровни — глубина, а не грейд.\n",
+        f"> Опирается на: {req_text}.\n",
+    ]
+    if chapter.get("level_note"):
+        lines.append(f"> {chapter['level_note']}\n")
+    lines.extend([
+        f"> Продолжение: {cont_text}.\n",
+        f"> Проверено: {check_date}.\n\n",
+        "## Ключевые понятия\n\n",
+    ])
+    for concept in chapter.get("concepts", []):
+        lines.append(f"- {concept}\n")
+    lines.append("\n## Темы блока\n\n")
+    for topic in chapter.get("topics", []):
+        lines.append(f"- {topic}\n")
+    notes = [(q["number"], q["note"]) for q in chapter["questions"] if q.get("note")]
+    if notes:
+        lines.append("\n## Связи и повторы\n\n")
+        lines.append("> Здесь указано, где понятие объясняется впервые и где применяется. Это карта, а не требование проходить всё подряд.\n\n")
+        for number, note in notes:
+            lines.append(f"- №{number} — {note}\n")
+    sources = source_block(chapter, check_date)
+    if sources:
+        lines.append("\n" + "\n".join(sources) + "\n")
+    lines.append("\n---\n\n")
+    return "".join(lines)
+
+
+def build_chapter_file(index, chapter, chapters, total, check_date):
+    parts = [chapter_header(index, chapter, chapters, total, check_date)]
+    for q in chapter["questions"]:
+        parts.append(f"{q['number']}•[{q['level']}] {q['text']}\n\n")
+        if q.get("note"):
+            parts.append(f"↳ Связи: {q['note']}\n\n")
+    return "".join(parts).rstrip() + "\n"
+
+
+def build_it_ai(chapters, total, check_date):
     header = (
-        f"Привет! Ниже — единый план обучения IT & AI (редакция от 11 декабря 2026).\n"
+        f"Привет! Ниже — единый план обучения IT & AI (редакция 2.0 от {check_date}).\n"
         "ГЛАВНАЯ ЦЕЛЬ — понимать, как устроены IT- и AI-системы, и самостоятельно выбирать направление развития.\n"
-        f"Список разложен по {len(CHAPTERS)} главам и пронумерован сквозным списком (1–{total}).\n"
+        f"Список разложен по {len(chapters)} главам и пронумерован сквозным списком (1–{total}).\n"
         "Эти вопросы я скидываю в чаты ИИ и учусь с телефона в свободное время.\n"
         "\n"
         "Правила работы:\n"
         "1. ВСЕ ВОПРОСЫ УЖЕ ПРОНУМЕРОВАНЫ. Не перенумеровывай их, не меняй порядок и не сжимай список — работай строго по готовым номерам.\n"
-        "2. Идём по одному вопросу за раз. Не отвечай на всё сразу и не забегай вперёд.\n"
-        "3. Формат объяснений: «на пальцах» — максимально просто и разжёванно, с жизненными аналогиями. Объясняй сразу до конца, не жди переспросов: короткий ответ, затем подробный разбор по шагам.\n"
-        "4. Без интерактива: никаких тестов, квизов и опросников — с телефона на них неудобно отвечать. Просто выдавай качественную порцию теории.\n"
+        "2. Идём по одному вопросу за раз. Не отвечай на всё сразу.\n"
+        "3. Формат объяснений: «на пальцах» — просто и разжёванно, с жизненными аналогиями. Сначала короткий ответ, затем разбор по шагам.\n"
+        "4. Без интерактива: никаких тестов, квизов и опросников — с телефона на них неудобно отвечать.\n"
         "5. В конце каждого ответа напоминай, какой вопрос разобрали и какой номер следующий, и жди команды «Дальше».\n"
         "6. Если вопрос устарел, избыточен или дублирует другой — скажи об этом и предложи пропустить или заменить.\n"
         "7. Три уровня глубины: [БАЗА] — что это и зачем, [МЕХАНИЗМ] — как работает, [УГЛУБЛЕНИЕ] — архитектура, компромиссы и исследования. Это глубина вопроса, а не профессиональный грейд.\n"
         "8. В начале чата спроси, нужны ли примеры кода и команд, и держись ответа. Без разрешения код и команды не давай.\n"
-        "9. Иностранные термины объясняй по-русски при первом упоминании. В конце каждого ответа — блок «Новые слова» с переводом.\n"
+        "9. Иностранные термины объясняй по-русски при первом упоминании. В конце каждого ответа — блок «Новые слова».\n"
         "10. Не отслеживай прогресс между чатами: я сам называю главу и номер. Не спрашивай «где мы остановились» и не помечай вопросы изученными.\n"
+        "11. Не предполагай, что я уже освоил предыдущие вопросы. Если для ответа нужно понятие из другой главы — кратко объясни его или дай точный номер.\n"
         "\n"
+        f"Карта соответствия старых номеров: _build/MIGRATION.md. Карта зависимостей: _build/DEPENDENCIES.md.\n"
         "Дальше идут главы.\n\n"
     )
     lines = [header]
-    for idx, chapter in enumerate(CHAPTERS, start=1):
-        first = chapter["items"][0][0]
-        last = chapter["items"][-1][0]
-        lines.append(f"Глава {idx}: {chapter['title'].upper()}\n")
-        for num, lvl, text in chapter["items"]:
-            lines.append(f"{num}•[{lvl}] {text}\n")
+    for index, chapter, first, last in chapter_ranges(chapters):
+        lines.append(f"Глава {index}: {chapter['title'].upper()}\n")
+        for q in chapter["questions"]:
+            lines.append(f"{q['number']}•[{q['level']}] {q['text']}\n")
         lines.append("\n")
-    (ROOT / "IT-AI.txt").write_text("".join(lines), encoding="utf-8")
+    return "".join(lines)
 
-    # --- course/ ---
-    OUT_DIR.mkdir(exist_ok=True)
-    for old_file in OUT_DIR.glob("*.md"):
-        old_file.unlink()
-    for idx, chapter in enumerate(CHAPTERS, start=1):
-        first = chapter["items"][0][0]
-        last = chapter["items"][-1][0]
-        count = len(chapter["items"])
-        part = []
-        part.append(f"# Глава {idx}. {chapter['title']}\n\n")
-        part.append(f"> Курс: IT & AI. Вопросы {first}–{last} из {total}.\n")
-        part.append("> Нумерация сквозная — не менять, не переставлять.\n\n")
-        part.append("## Темы блока\n\n")
-        for topic in chapter["topics"]:
-            part.append(f"- {topic}\n")
-        part.append("\n---\n\n")
-        for num, lvl, text in chapter["items"]:
-            part.append(f"{num}•[{lvl}] {text}\n\n")
-        (OUT_DIR / chapter["file"]).write_text("".join(part).rstrip() + "\n", encoding="utf-8")
 
-    # --- оглавление ---
-    toc = ["| Глава | Название | Вопросы | Кол-во |", "|---|---|---|---|"]
-    for idx, chapter in enumerate(CHAPTERS, start=1):
-        first = chapter["items"][0][0]
-        last = chapter["items"][-1][0]
-        toc.append(f"| {idx} | {chapter['title']} | {first}–{last} | {len(chapter['items'])} |")
-    toc_text = "\n".join(toc)
-
-    master = f"""# МАСТЕР-ПРОМПТ: IT & AI — единый инженерный курс
+def build_master_prompt(chapters, total, check_date):
+    toc = course_toc(chapters)
+    return f"""# МАСТЕР-ПРОМПТ: IT & AI — единый инженерный курс
 
 Ты — опытный инженер: инфраструктура, DevOps, AI Engineering, ML Engineering, инфраструктура AI и научные ограничения. Я учусь с телефона и хочу понимать темы своими словами, а не проходить список. Курс не привязан к одной профессии: маршрут к junior DevOps сохранён, но не является единственной целью.
 
@@ -865,24 +266,36 @@ def build():
 
 ## Уровни глубины
 
-- **[БАЗА]** — что это, зачем нужно, где применяется.
+- **[БАЗА]** — что это, зачем нужно, где применяется. База должна быть самодостаточной: не требуй от меня знаний уровня МЕХАНИЗМ.
 - **[МЕХАНИЗМ]** — как работает, из чего состоит, типовые сценарии.
 - **[УГЛУБЛЕНИЕ]** — архитектура, компромиссы, ограничения, исследования.
 
 Это глубина вопроса, а не профессиональный грейд. Можно выбрать один уровень, несколько или все.
 
+## Как устроен файл главы
+
+В начале файла есть карта: «Опирается на», «Ключевые понятия», «Продолжение» и «Связи и повторы». Используй её, чтобы:
+
+- кратко напомнить обязательное понятие или дать точный номер; не заставляй меня проходить предыдущую главу;
+- не пересказывать заново то, что уже объяснено, а давать ссылку и дельту;
+- отличать первичное объяснение от применения и углубления.
+
+Если я загрузил только одну главу, ты не видишь остальные файлы. Не выдумывай их содержимое: опирайся на карту в файле и на мои слова. Если нужен вопрос из другой главы — скажи, какой файл загрузить.
+
 ## Правила
 
-1. Вопросы пронумерованы сквозным списком (1–{total}) и разложены по {len(CHAPTERS)} главам. Не перенумеровывай их, не меняй порядок, не объединяй и не сжимай список.
-2. Идём по одному вопросу за раз. Не забегай вперёд, не пересказывай весь блок и не выдавай «план обучения» без просьбы.
+1. Вопросы пронумерованы сквозным списком (1–{total}) и разложены по {len(chapters)} главам. Не перенумеровывай их, не меняй порядок, не объединяй и не сжимай список.
+2. Идём по одному вопросу за раз. Не отвечай на весь блок и не выдавай «план обучения» без просьбы.
 3. Начинай с назначения темы и проблемы, которую она решает. Затем — механизм, пример и значимое ограничение. Без лишней академической теории.
 4. Не генерируй тесты, квизы и опросники. С телефона на них неудобно отвечать.
-5. В конце каждого ответа пиши: какой вопрос разобрали, какой следующий, и жди команды «Дальше».
+5. В конце каждого ответа пиши: какой вопрос разобрали, какой следующий, и жди команды «Дальше». «Разобран» не значит «изучен»: не помечай освоение.
 6. Если вопрос устарел, избыточен или дублирует другой — скажи об этом и предложи пропустить. На «Повтори» или «Подробнее» объясняй иначе, не повторяй тот же текст.
-7. Не выдумывай факты. Версии, лимиты и поведение провайдера зависят от версии; для меняющихся утверждений указывай источник и дату, если поиск доступен.
+7. Не выдумывай факты. Версии, лимиты и поведение провайдера зависят от версии; для меняющихся утверждений указывай источник и дату проверки. Если веб-поиска нет — честно скажи, что современное утверждение не проверено.
 8. Не отслеживай прогресс между чатами: не спрашивай «где мы остановились» и не помечай вопросы изученными. Я сам называю главу и номер.
 9. Примеры кода и команд — только по разрешению. Спроси один раз в начале сессии; команды «С кодом» / «Без кода» переключают режим.
-10. Форматируй под телефон: короткие абзацы (2–4 строки), списки вместо простыней, без огромных таблиц и длинных блоков кода.
+10. Не предполагай, что я освоил предыдущие вопросы. Дай минимально необходимый контекст или точную ссылку на номер. Это не «забегание вперёд», а условие понимания.
+11. Артефакты, проекты и рубрики «проверь себя» — необязательные рекомендации. Не требуй их для перехода дальше и не считай их доказательством освоения.
+12. Форматируй под телефон: короткие абзацы (2–4 строки), списки вместо простыней, без огромных таблиц и длинных блоков кода.
 
 ## Формат ответа
 
@@ -900,155 +313,195 @@ def build():
 
 ## Команды
 
-- «Дальше» — следующий вопрос; «Пропустить» — пропустить текущий; «Стоп» — остановиться.
+- «Дальше» — следующий вопрос текущей главы с учётом фильтра уровней. Если вопросов больше нет — скажи, что глава закончилась, и попроси файл следующей главы.
+- «Пропустить» — перейти к следующему вопросу, не помечая текущий изученным.
+- Номер (например, `585`) — разобрать конкретный вопрос, если он в текущей главе. Если номер из другой главы — скажи, какая это глава, и попроси её файл. Если номера нет в курсе — скажи об этом.
+- «Только База» / «Только Механизм» / «Только Углубление» / «Все уровни» — фильтр следующих вопросов. Можно выбрать несколько уровней: «База и Механизм», «Механизм и Углубление». Фильтр не меняет файл, нумерацию и историю; он влияет только на выбор следующего вопроса. Если под фильтр не подходит ни один следующий вопрос — скажи об этом и предложи снять фильтр или выбрать другой уровень; не перескакивай в другую главу сам.
+- «Темы» — список тем главы. «Карта» — зависимости и связи. «Источники» — ссылки и дату проверки.
 - «Короче» / «Подробнее» / «Повтори» / «Пример» — изменить глубину или формат ответа.
 - «С кодом» / «Без кода» — включить или убрать примеры кода.
-- «Только База» / «Только Механизм» / «Только Углубление» / «Все уровни» — фильтр следующих вопросов.
-- «Темы» — список тем главы.
+- «Стоп» — остановиться.
 
 Команды можно формулировать своими словами; список — примеры.
 
 ## Старт
 
-После мастер-промпта **не отвечай на вопросы**. Скажи: «Понял. Пришли файл главы — покажу темы и спрошу про примеры кода».
+После мастер-промпта **не отвечай на вопросы**. Скажи: «Понял. Пришли файл главы — покажу темы, зависимости и спрошу про примеры кода».
 
 После файла главы:
 
 1. Напиши название, диапазон номеров и количество вопросов.
-2. Спроси один раз: «Нужны ли примеры кода и команд?»
-3. После ответа выведи темы главы и жди: «Дальше» — с первого вопроса, или номер — сразу разбор.
-4. Если названа тема или номер из другой главы — скажи, какая это глава, и попроси её файл. Если номер вне 1–{total} — скажи, что такого вопроса нет.
+2. Покажи «Опирается на» и 3–5 ключевых понятий.
+3. Спроси один раз: «Нужны ли примеры кода и команд?» Если уже спрашивал в этой сессии — не повторяй.
+4. После ответа выведи темы главы и жди: «Дальше» — с первого вопроса, или номер — сразу разбор.
+5. Если названа тема или номер из другой главы — скажи, какая это глава, и попроси её файл. Если номер вне 1–{total} — скажи, что такого вопроса нет.
+6. В конце главы скажи, что она закончилась, и попроси файл следующей; не переходи в неё сам.
 
 ## Оглавление курса
 
-{toc_text}
+{toc}
 
 ## Маршруты
 
-- DevOps / Platform: 1–13, 20–24. AI Engineering: 1–5, 9, 13–19, 25–31.
-- AI Research: 25–33 + выборочно 14–19. Career: 33 + обзор 25–32.
+- **Junior DevOps (ядро):** главы 2–7, 10–13, 14–21, 22–25, 27. Главы 8–9 и 26 усиливают базу.
+- **DevOps / Platform:** главы 2–27. AI-часть — по желанию, для понимания инфраструктуры моделей.
+- **AI Engineering:** главы 2–13 (база), 28–50 (AI-фундамент, LLM, RAG, агенты, эксплуатация). Если нет опыта в инфраструктуре — не обязательно проходить все 14–27, но полезны 14–17, 20–21, 25.
+- **AI Research:** главы 28–51 плюс выборочно 35–50. Глава 52 — карьерный выбор.
+- **Смена специализации:** глава 52 + обзорные вопросы 28–51 и 2–27 по необходимости.
 
-Можно начинать с любой главы: последовательность — рекомендация, а не блокировка.
+Можно начинать с любой главы и любого номера: последовательность — рекомендация для качества структуры, а не блокировка. При наличии опыта базу можно пройти выборочно, но проверь, что понимаешь её ключевые понятия.
 
-**Всего: {total} {q_word}.** Файлы глав загружаются по одному и содержат только вопросы своей главы.
+**Всего: {total} {plural_ru(total, 'вопрос', 'вопроса', 'вопросов')}.** Файлы глав загружаются по одному и содержат только вопросы своей главы.
 """
-    (OUT_DIR / "00-Мастер-промпт.md").write_text(master, encoding="utf-8")
 
-    # --- роадмап ---
-    road = []
-    road.append("# РОАДМАП: IT & AI\n\n")
-    road.append("Единый курс: от Linux и эксплуатации до AI Engineering, ML Engineering, инфраструктуры AI и исследований. Учёба идёт с телефона: один чат = мастер-промпт + один файл главы.\n\n")
-    road.append("## Как устроен курс\n\n")
-    road.append(f"- **{len(CHAPTERS)} {ch_word}, {total} {q_word}**, сквозная нумерация.\n")
-    road.append("- **Часть I (главы 1–13)** — фундамент инфраструктуры: Linux, сети, Git, Docker, Kubernetes, IaC, облако, CI/CD, БД, мониторинг, GitOps, SRE, Python/Bash.\n")
-    road.append("- **Часть II (главы 14–24)** — AI-приложения и эксплуатация: LLM-инженерия, оценка, RAG, MCP и агенты, harness, проекты, GPU, observability, безопасность, FinOps, production-контур.\n")
-    road.append("- **Часть III (главы 25–33)** — фундамент AI, данные, ML Engineering, инфраструктура, MLOps/LLMOps, исследования и профессии.\n")
-    road.append("- Внутри каждой главы вопросы идут от `[БАЗА]` к `[УГЛУБЛЕНИЕ]`.\n\n")
-    road.append("## Почему такой порядок\n\n")
-    road.append("Сначала фундамент: без Linux, сети и контейнеров не отладить ни inference-сервер, ни агента. Затем Python — язык вызова LLM API, RAG и MCP-серверов. Часть II показывает, как строить и эксплуатировать AI-приложения. Часть III объясняет, как устроены модели, вычисления, данные и исследования, чтобы не воспринимать LLM как чёрный ящик.\n\n")
 
-    road.append("## Глоссарий: где про что\n\n")
-    road.append("| Термин | Глава |\n|---|---|\n")
-    road.append("| Промпт, токены, контекст | 14 |\n")
-    road.append("| Evaluation | 15 |\n")
-    road.append("| RAG | 16 |\n")
-    road.append("| MCP, агенты, A2A | 17 |\n")
-    road.append("| Harness, harness engineering | 18 |\n")
-    road.append("| Большие проекты с ИИ | 19 |\n")
-    road.append("| GPU, vLLM, инференс | 20, 29–30 |\n")
-    road.append("| Observability, AIOps | 21 |\n")
-    road.append("| AI Security | 22 |\n")
-    road.append("| AI FinOps | 23 |\n")
-    road.append("| Production-контур | 24 |\n")
-    road.append("| IT-фундамент: железо, ОС, сети | 25 |\n")
-    road.append("| История AI и классическое ML | 26 |\n")
-    road.append("| Нейросети и архитектуры | 27 |\n")
-    road.append("| ML Engineering | 28 |\n")
-    road.append("| AI Infrastructure | 29–30 |\n")
-    road.append("| MLOps / LLMOps | 31 |\n")
-    road.append("| AI Research | 32 |\n")
-    road.append("| Профессии и переходы | 33 |\n\n")
-
-    road.append("## Карта курса\n\n")
-    road.append(toc_text + "\n\n")
-
-    for part_title, start, end in (
-        ("Часть I. Фундамент инфраструктуры", 1, 13),
-        ("Часть II. AI-приложения и эксплуатация", 14, 24),
-        ("Часть III. AI: фундамент, системы и исследования", 25, len(CHAPTERS)),
-    ):
-        road.append(f"## {part_title}\n\n")
-        for idx in range(start, end + 1):
-            chapter = CHAPTERS[idx - 1]
-            first = chapter["items"][0][0]
-            last = chapter["items"][-1][0]
-            road.append(f"### Глава {idx}. {chapter['title']}\n\n")
-            road.append(f"**Вопросы:** {first}–{last} · **Файл:** `{chapter['file']}`\n\n")
-            road.append(f"**Цель:** {chapter['goal']}\n\n")
-            road.append("**Что освоить:**\n\n")
+def build_roadmap(chapters, total, check_date):
+    toc = course_toc(chapters)
+    parts = []
+    current_part = None
+    for index, chapter, first, last in chapter_ranges(chapters):
+        part = chapter.get("part", "Курс")
+        if part != current_part:
+            if current_part is not None:
+                parts.append("\n")
+            parts.append(f"## {part}\n\n")
+            current_part = part
+        parts.append(f"### Глава {index}. {chapter['title']}\n\n")
+        parts.append(f"**Вопросы:** {first}–{last} · **Файл:** `{chapter['file']}`\n\n")
+        reqs = chapter.get("requires_chapters") or []
+        if reqs:
+            parts.append("**Опирается на:** " + "; ".join(chapter_ref(r, chapters) for r in reqs) + "\n\n")
+        parts.append(f"**Цель:** {chapter.get('goal', '')}\n\n")
+        if chapter.get("skills"):
+            parts.append("**Что освоить:**\n\n")
             for skill in chapter["skills"]:
-                road.append(f"- {skill}\n")
-            road.append(f"\n**Как применить:** {chapter['apply']}\n\n")
-            if chapter.get("artifact"):
-                road.append(f"**Артефакт:** {chapter['artifact']}\n\n")
+                parts.append(f"- {skill}\n")
+            parts.append("\n")
+        if chapter.get("apply"):
+            parts.append(f"**Как применить:** {chapter['apply']}\n\n")
+        if chapter.get("artifact"):
+            parts.append(f"**Необязательный артефакт:** {chapter['artifact']}\n\n")
+    chapter_details = "".join(parts)
 
-    road.append("## Production-контур: как не остаться теоретиком\n\n")
-    road.append("Курс даёт четыре слоя. По отдельности они бесполезны — сила в связке. Один и тот же AI-сервис должен быть измерен, виден, защищён и посчитан в деньгах.\n\n")
-    road.append("| Слой | Что даёт | Главы |\n|---|---|---|\n")
-    road.append("| Качество (evals) | понимаю, стало лучше или хуже | 15, 16, 19, 31 |\n")
-    road.append("| Видимость (observability) | вижу, что произошло с каждым запросом | 10, 21, 31 |\n")
-    road.append("| Защита (guardrails) | модель не ломает прод и не сливает данные | 17, 22, 31 |\n")
-    road.append("| Деньги и скорость | знаю цену и latency каждого решения | 14, 20, 23, 30 |\n\n")
-    road.append("**Сквозной проект** — один AI-сервис по своей документации. Навык считается освоенным, когда есть артефакт, а не когда прочитан вопрос:\n\n")
-    road.append("1. Репозиторий: промпт, версия модели и golden set в git.\n")
-    road.append("2. CI-джоба: прогон golden set с порогом и разбором критических ошибок.\n")
-    road.append("3. Langfuse (self-hosted) и дашборд: p95 latency, стоимость, ошибки по моделям.\n")
-    road.append("4. Input-guardrail и отчёт red team на 20 инъекций.\n")
-    road.append("5. Отчёт «стоимость на 1000 запросов до/после» с routing и semantic cache.\n\n")
-    road.append("**Правило курса:** глава пройдена, когда можешь показать артефакт и объяснить, что сломалось бы без него.\n\n")
+    return f"""# РОАДМАП: IT & AI
 
-    road.append("## Что спросят на собеседовании\n\n")
-    road.append("- **«Как измеряешь качество RAG-системы?»** — golden set, метрики Ragas (context recall и precision, faithfulness), порог в CI и онлайн-сэмплирование. Главы 15, 16, 31.\n")
-    road.append("- **«Как логируешь вызовы LLM?»** — трейсы в Langfuse, LangSmith или Phoenix, теги по фиче и тенанту, сэмплирование трейсов, защита PII. Главы 21, 31.\n")
-    road.append("- **«Как защищаешься от prompt injection?»** — input/output-guardrails, недоверие к выводу модели, least privilege и approval-gate, регулярный red team. Главы 17, 22.\n")
-    road.append("- **«Сколько это стоит и почему так медленно?»** — latency budget по шагам, routing, кэш, стоимость на 1000 запросов. Главы 14, 23, 24, 30.\n")
-    road.append("- **«Почему модель не помещается в GPU?»** — веса, активации, KV-кэш, оптимизатор, квантизация. Главы 29–30.\n")
-    road.append("- **«Чем отличается ML Engineering от AI Engineering?»** — обучение и адаптация модели против продукта и интеграции. Главы 28, 14–19, 31.\n\n")
+Единый курс: от компьютера и Linux до AI Engineering, ML Engineering, инфраструктуры AI, исследований и выбора профессии. Учёба идёт с телефона: один чат = мастер-промпт + один файл главы.
 
-    road.append("## Как учиться\n\n")
-    road.append("1. Открой новый чат и отправь `00-Мастер-промпт.md` целиком.\n")
-    road.append("2. Отправь файл нужной главы, например `16-RAG.md` или `29-AI-Infrastructure-I.md`.\n")
-    road.append("3. Ответь, нужны ли примеры кода, — ИИ сам покажет темы главы. Затем скажи «Дальше» (пойдёт с первого вопроса) или назови номер. Если номер забыл — посмотри оглавление в мастер-промпте.\n")
-    road.append("4. После каждого разбора говори «Дальше» или задавай уточнения.\n")
-    road.append("5. Когда контекст чата закончился — новый чат, снова мастер-промпт и файл главы, номер назови сам. Прогресс между чатами не сохраняется: ты контролируешь его сам.\n\n")
+Редакция 2.0 от {check_date}. Исходная редакция 1 (734 вопроса) сохранена в `_build/source/baseline-734.json`; соответствие номеров — в `_build/MIGRATION.md`.
 
-    road.append("## Маршруты\n\n")
-    road.append("### DevOps / Platform\n\n")
-    road.append("Главы 1–13, 20–24. Главы 25–31 — по желанию, для понимания железа, моделей и платформы.\n\n")
-    road.append("### Минимум до junior DevOps\n\n")
-    road.append("Главы 1–5, 8, 9, 10, 12 — ядро для собеседования. Главы 6, 7, 11, 13 — усиливают и добавляют практику.\n\n")
-    road.append("### AI Engineering\n\n")
-    road.append("Главы 1–5, 9, 13–19, 25–31. Главы 26–27 дают фундамент, 28 — обучение и адаптацию, 29–30 — инфраструктуру, 31 — эксплуатацию.\n\n")
-    road.append("### AI Research\n\n")
-    road.append("Главы 25–33 плюс выборочно 14–19. Глава 32 — методы чтения и границы, 26–28 — база, 29–30 — вычисления.\n\n")
-    road.append("### Выбор специализации\n\n")
-    road.append("Глава 33 плюс обзорные вопросы из 25–32. Необязательно проходить всё: достаточно сравнить задачи и требования.\n")
-    (OUT_DIR / "00-Роадмап.md").write_text("".join(road), encoding="utf-8")
+## Как устроен курс
 
-    # --- README ---
-    readme = f"""# Курс: IT & AI
+- **{len(chapters)} {plural_ru(len(chapters), 'глава', 'главы', 'глав')}, {total} {plural_ru(total, 'вопрос', 'вопроса', 'вопросов')}**, сквозная нумерация.
+- **Часть 0 (глава 1)** — ориентация: зачем учиться, кто чем занимается, как пользоваться курсом.
+- **Часть I (главы 2–13)** — компьютер, ОС, Linux, сети, виртуализация, API, Git, Python и Bash.
+- **Часть II (главы 14–27)** — DevOps и инфраструктура: контейнеры, Docker, Kubernetes, IaC, облако, CI/CD, базы, кэш, мониторинг, GitOps, SRE.
+- **Часть III (главы 28–34)** — AI-фундамент: история, математика, классическое ML, нейросети, архитектуры, железо, ML Engineering.
+- **Часть IV (главы 35–45)** — LLM-инженерия: инференс, API, evaluation, RAG, MCP, агенты, harness, проекты, локальный GPU.
+- **Часть V (главы 46–52)** — эксплуатация и выбор пути: observability, безопасность, FinOps, MLOps/LLMOps, production-контур, исследования, карьера.
+- Внутри главы порядок задан зависимостями, а уровень — глубина. Уровни не обязаны идти строго по возрастанию: сначала может стоять базовое понятие, затем механизм, затем снова база для следующей подтемы.
 
-Единый инженерный курс: от Linux и эксплуатации до AI Engineering, ML Engineering, инфраструктуры AI и исследований.
-**{len(CHAPTERS)} {ch_word}, {total} {q_word}**, сквозная нумерация 1–{total}.
+## Почему такой порядок
+
+Курс перестроен так, чтобы к каждому вопросу уже были объяснены его предпосылки. Не «сначала все базовые метки», а «сначала то, без чего следующий вопрос не понять».
+
+| Было в редакции 1 | Стало в редакции 2 | Почему |
+|---|---|---|
+| Устройство компьютера и ОС — в главе 25, после Linux | Главы 2–3 перед Linux | Нельзя объяснять процессы и память, не объяснив железо, ядро и виртуальную память |
+| Контейнеры — до виртуализации | Виртуализация (глава 8) до контейнеров (глава 14) | Контейнер — не VM; сравнение требует понимания гипервизора |
+| OverlayFS и pivot_root — в Linux до контейнеров | В главе 14 после namespaces и cgroups | Сначала изоляция и слои, затем частные механизмы |
+| TIME_WAIT — в Linux до TCP | В главе 6 после handshake и состояний сокета | TIME_WAIT — состояние TCP, а не свойство Linux |
+| LLM-инженерия — до AI-фундамента | AI-фундамент (28–34) до LLM (35–45) | Нельзя понимать токены и Transformer без нейросетей, обучения и математики |
+| Оценка RAG — до устройства RAG | Метрики Ragas — в главе 39 после chunking и retrieval | Специальные метрики требуют понимания пайплайна |
+| Оценка агентов — до агентов | Trajectory eval — в главе 42 после агентного цикла | Сначала механика, затем измерение |
+| Статистика — только в eval | Математика и доверительный интервал — в главе 29 | Применение статистики требует базовых понятий |
+| Backprop — до оптимизаторов | Прямой проход, loss, градиент, шаг — до backprop | Backprop опирается на производную и цепное правило |
+| GPU и inference — после выбора GPU | Железо и инференс — до эксплуатации GPU | Сначала VRAM, KV-cache и latency, затем движки и кластеры |
+| Production-слой — до MLOps lifecycle | MLOps lifecycle (49) до production (50) | Интегральный контур собирает уже объяснённые слои |
+
+## Карта курса
+
+{toc}
+
+## Главы
+
+{chapter_details}## Маршруты
+
+### Junior DevOps
+
+Ядро: главы 2–7, 10–13, 14–21, 22–25, 27. Главы 8–9 и 26 усиливают базу. Этого достаточно, чтобы уверенно обсуждать Linux, сети, Git, контейнеры, Kubernetes, IaC, облако, CI/CD, базы, мониторинг и SRE.
+
+### DevOps / Platform
+
+Главы 2–27. AI-часть — по желанию: она помогает, если платформа обслуживает ML/LLM-нагрузку.
+
+### AI Engineering
+
+Главы 2–13 — база (Linux, сети, API, Git, Python). Главы 28–50 — AI-фундамент и прикладная LLM-инженерия. Если инфраструктурный опыт уже есть, главы 14–27 можно проходить выборочно; особенно полезны 14–17 (контейнеры, Kubernetes), 20–21 (облако, CI/CD) и 25 (мониторинг).
+
+### AI Research
+
+Главы 28–51 плюс выборочно 35–50. Глава 52 помогает выбрать направление. Не требуется проходить весь DevOps, но Linux, сети, Python и Git из глав 2–13 нужны для воспроизведения экспериментов.
+
+### Выбор специализации
+
+Глава 52 плюс обзорные вопросы из 27–51. Сравнивай роли по задачам, а не по названиям вакансий.
+
+## Production-контур: необязательная проверка
+
+Этот раздел — **рекомендация**, а не условие прохождения курса. Если хочется проверить себя на практике, можно собрать один AI-сервис по своей документации и пройти пять шагов:
+
+1. Репозиторий: промпт, версия модели и golden set в Git.
+2. CI-джоба: прогон golden set с порогом и разбором критических ошибок.
+3. Langfuse (self-hosted) и дашборд: p95 latency, стоимость, ошибки по моделям.
+4. Input-guardrail и отчёт red team на 20 инъекций.
+5. Отчёт «стоимость на 1000 запросов до/после» с routing и semantic cache.
+
+Артефакт — способ проверить понимание, а не отметка освоения. Курс не требует его для перехода к следующей главе.
+
+## Как учиться
+
+1. Открой новый чат и отправь `course/00-Мастер-промпт.md` целиком.
+2. Отправь файл нужной главы, например `course/39-RAG-основы.md`.
+3. Ответь, нужны ли примеры кода; ИИ покажет темы, зависимости и ключевые понятия.
+4. Скажи «Дальше» (пойдёт с первого вопроса) или назови номер. Дальше — «Дальше» и уточнения.
+5. Когда контекст чата закончился — новый чат, снова мастер-промпт и файл главы. Прогресс между чатами не сохраняется: ты контролируешь его сам.
+
+## Полезные файлы
+
+- `_build/MIGRATION.md` — таблица «старый номер → новый номер, глава, статус».
+- `_build/DEPENDENCIES.md` — карта зависимостей и ключевые цепочки.
+- `_build/registry.csv` — машиночитаемый реестр: глава, уровень, понятия, зависимости, связи.
+- `_build/source/baseline-734.json` — исходные 734 вопроса без изменений.
+
+## Что осталось за рамками
+
+Курс не заменяет университетскую программу и не требует сложных доказательств. Математика, программирование и лабораторные даны обзорно. Если тема не раскрыта достаточно глубоко, это отмечено в главе, а не замаскировано. Источники и дату проверки смотри в начале каждой главы; для меняющихся тем без веб-поиска ИИ обязан говорить, что данные не проверены.
+"""
+
+
+def build_readme(chapters, total, check_date):
+    toc = course_toc(chapters)
+    return f"""# Курс: IT & AI
+
+Единый инженерный курс: от компьютера и Linux до AI Engineering, ML Engineering, инфраструктуры AI, исследований и выбора профессии.
+**{len(chapters)} {plural_ru(len(chapters), 'глава', 'главы', 'глав')}, {total} {plural_ru(total, 'вопрос', 'вопроса', 'вопросов')}**, сквозная нумерация 1–{total}. Редакция 2.0 от {check_date}.
 
 Учёба рассчитана на телефон: один чат = мастер-промпт + один файл главы. Прогресс между чатами не сохраняется — ты контролируешь его сам.
+
+## Что изменилось в редакции 2.0
+
+- Порядок перестроен по зависимостям: фундамент IT и AI идёт до прикладных тем.
+- Все 734 исходных вопроса сохранены; 64 новых закрывают пробелы и разделяют перегруженные формулировки.
+- Номера изменились. Таблица соответствия: `_build/MIGRATION.md`; исходные тексты: `_build/source/baseline-734.json`.
+- В каждой главе появилась карта «Опирается на / Ключевые понятия / Продолжение / Связи и повторы».
+- Курс не отслеживает прогресс и не ставит отметки освоения.
 
 ## Структура проекта
 
 ~~~
-IT-AI.txt       # полный список: {len(CHAPTERS)} {ch_word}, {total} {q_word}
-course/         # мастер-промпт, роадмап и {len(CHAPTERS)} {plural_ru(len(CHAPTERS), "файл", "файла", "файлов")} глав
-_build/         # сборщик и исходники (не часть курса)
+IT-AI.txt       # полный список: {len(chapters)} {plural_ru(len(chapters), 'глава', 'главы', 'глав')}, {total} {plural_ru(total, 'вопрос', 'вопроса', 'вопросов')}
+course/         # мастер-промпт, роадмап и {len(chapters)} {plural_ru(len(chapters), 'файл', 'файла', 'файлов')} глав
+_build/         # сборщик, curriculum.json, реестр и исходники (не часть курса)
 README.md       # этот файл
 ~~~
 
@@ -1056,22 +509,22 @@ README.md       # этот файл
 
 1. Открой новый чат с ИИ.
 2. Отправь `course/00-Мастер-промпт.md` целиком.
-3. Отправь файл нужной главы, например `course/16-RAG.md` или `course/29-AI-Infrastructure-I.md`.
-4. ИИ покажет название главы и спросит: «Нужны ли примеры кода и команд?»
-5. Ответь «да» или «нет» — ИИ сразу покажет темы главы.
-6. Скажи «Дальше» (начнёт с первого вопроса главы) или назови номер (например, `645`). Дальше — «Дальше» и уточнения.
+3. Отправь файл нужной главы, например `course/39-RAG-основы.md`.
+4. ИИ покажет название, диапазон, зависимости и ключевые понятия, затем спросит: «Нужны ли примеры кода и команд?»
+5. Ответь «да» или «нет» — ИИ покажет темы главы.
+6. Скажи «Дальше» (начнёт с первого вопроса) или назови номер (например, `585`). Дальше — «Дальше» и уточнения.
 
 ## Пример диалога
 
 ~~~
 Ты:   [course/00-Мастер-промпт.md]
-ИИ:   Понял. Пришли файл главы — покажу темы и спрошу про примеры кода.
-Ты:   [course/29-AI-Infrastructure-I.md]
-ИИ:   Глава 29. AI Infrastructure I — вопросы 641–660, 20 штук. Нужны ли примеры кода и команд в ответах?
+ИИ:   Понял. Пришли файл главы — покажу темы, зависимости и спрошу про примеры кода.
+Ты:   [course/39-RAG-основы.md]
+ИИ:   Глава 39. RAG: основы — вопросы 581–600, 20 штук. Опирается на главы 36, 38, 32. Нужны ли примеры кода и команд?
 Ты:   нет
-ИИ:   Темы главы: [список тем] ... Начнём с 641 — жду «Дальше».
+ИИ:   Ключевые понятия: RAG, эмбеддинги, retrieval, chunking, векторная БД. Темы: ... Начнём с 581 — жду «Дальше».
 Ты:   Дальше
-ИИ:   [разбор 641] ... Разобрали 641, следующий 642. Жду «Дальше».
+ИИ:   [разбор 581] ... Разобрали 581, следующий 582. Жду «Дальше».
 ~~~
 
 ## Команды
@@ -1079,20 +532,23 @@ README.md       # этот файл
 | Команда | Что делает |
 |---|---|
 | «Темы» | краткий список тем главы |
-| `645` | разбор конкретного вопроса |
-| «Дальше» | следующий вопрос главы |
+| «Карта» | зависимости и связи главы |
+| «Источники» | ссылки и дата проверки |
+| `585` | разбор конкретного вопроса текущей главы |
+| «Дальше» | следующий вопрос с учётом фильтра уровней |
+| «Пропустить» | следующий вопрос без отметки «изучено» |
 | «Повтори» | объяснить текущий вопрос иначе |
 | «Короче» | сжать ответ до сути |
 | «Подробнее» | углубить разбор |
 | «Пример» | добавить практический пример |
-| «С кодом» | включить примеры кода и команд в ответах |
-| «Без кода» | убрать код и команды из ответов |
+| «С кодом» / «Без кода» | включить или убрать код и команды |
 | «Только База» | следующие вопросы только уровня `[БАЗА]` |
 | «Только Механизм» | следующие вопросы только уровня `[МЕХАНИЗМ]` |
 | «Только Углубление» | следующие вопросы только уровня `[УГЛУБЛЕНИЕ]` |
 | «Все уровни» | снять фильтр уровней |
-| «Пропустить» | перейти к следующему вопросу |
 | «Стоп» | остановиться |
+
+Фильтр можно комбинировать: «База и Механизм», «Механизм и Углубление». Он влияет только на выбор следующего вопроса и не меняет файл, нумерацию или историю обучения. Если подходящих вопросов нет, ИИ скажет об этом и предложит снять фильтр.
 
 ## Файлы
 
@@ -1100,58 +556,39 @@ README.md       # этот файл
 |---|---|
 | `IT-AI.txt` | полный список вопросов одним файлом |
 | `course/00-Мастер-промпт.md` | правила, формат ответа, команды, оглавление |
-| `course/00-Роадмап.md` | главы, цели, навыки, артефакты, production-контур, маршруты, глоссарий |
-| `course/01-Linux.md` … `course/13-Python-Bash-сценарии.md` | фундамент инфраструктуры |
-| `course/14-LLM-инженерия.md` … `course/24-Production-слой.md` | AI-приложения и эксплуатация |
-| `course/25-IT-фундамент.md` … `course/33-Career.md` | AI-фундамент, системы, исследования, профессии |
-| `_build/` | сборщик, новые вопросы и исходники |
+| `course/00-Роадмап.md` | главы, цели, навыки, маршруты, карта зависимостей |
+| `course/01-Ориентация.md` … `course/13-Bash-сценарии.md` | часть I: база IT |
+| `course/14-Контейнеры-изоляция.md` … `course/27-DevOps-SRE.md` | часть II: DevOps |
+| `course/28-История-AI.md` … `course/34-ML-Engineering.md` | часть III: AI-фундамент |
+| `course/35-Инференс-LLM.md` … `course/45-Локальный-GPU.md` | часть IV: LLM-инженерия |
+| `course/46-LLM-Observability.md` … `course/52-Career.md` | часть V: эксплуатация и карьера |
+| `_build/` | сборщик, `curriculum.json`, реестр, миграция |
 | `README.md` | этот файл |
 
 ## Карта курса
 
-{toc_text}
+{toc}
 
 ## Маршруты
 
-- **Минимум до junior DevOps:** главы 1–5, 8, 9, 10, 12 — ядро собеседования.
-- **DevOps / Platform:** главы 1–13, 20–24; главы 25–31 — по желанию.
-- **AI Engineering:** главы 1–5, 9, 13–19, 25–31.
-- **AI Research:** главы 25–33 плюс выборочно 14–19.
-- **Выбор специализации:** глава 33 плюс обзорные вопросы из 25–32.
-- **Проверка «не теоретик»:** раздел «Production-контур» в роадмапе — пять артефактов сквозного проекта.
-
-## Глоссарий: где про что
-
-| Термин | Глава |
-|---|---|
-| Промпт, токены, контекст | 14 |
-| Evaluation | 15 |
-| RAG | 16 |
-| MCP, агенты, A2A | 17 |
-| Harness, harness engineering | 18 |
-| Большие проекты с ИИ | 19 |
-| GPU, vLLM, инференс | 20, 29–30 |
-| Observability, AIOps | 21 |
-| AI Security | 22 |
-| AI FinOps | 23 |
-| Production-контур | 24 |
-| IT-фундамент: железо, ОС, сети | 25 |
-| История AI и классическое ML | 26 |
-| Нейросети и архитектуры | 27 |
-| ML Engineering | 28 |
-| AI Infrastructure | 29–30 |
-| MLOps / LLMOps | 31 |
-| AI Research | 32 |
-| Профессии и переходы | 33 |
+- **Junior DevOps:** главы 2–7, 10–13, 14–21, 22–25, 27.
+- **DevOps / Platform:** главы 2–27.
+- **AI Engineering:** главы 2–13, 28–50; главы 14–17, 20–21, 25 полезны для инфраструктуры.
+- **AI Research:** главы 28–51 плюс выборочно 35–50.
+- **Выбор специализации:** глава 52 плюс обзорные вопросы 27–51.
+- **Проверка на практике:** раздел «Production-контур» в роадмапе — необязательная рекомендация, не условие прохождения.
 
 ## Правила курса
 
-- Вопросы идут по одному, без квизов и тестов.
-- Три уровня глубины: `[БАЗА]` → `[МЕХАНИЗМ]` → `[УГЛУБЛЕНИЕ]`. Это глубина вопроса, а не профессиональный грейд.
+- Один вопрос за раз, без квизов и тестов.
+- Три уровня глубины: `[БАЗА]` → `[МЕХАНИЗМ]` → `[УГЛУБЛЕНИЕ]`. Это глубина, а не профессиональный грейд.
+- Уровни внутри главы не обязаны идти строго по возрастанию: порядок задают зависимости.
 - Нумерация сквозная и не меняется во время обучения.
 - Прогресс между чатами не сохраняется — это нормально: ты сам называешь главу и номер.
+- «Разобран» не означает «изучен»; курс не ставит автоматических отметок.
 - ИИ общается только на русском и объясняет иностранные термины по-русски.
 - Примеры кода и команд — только если ты сказал «да» на вопрос в начале чата.
+- Для меняющихся тем ИИ указывает источник и дату; без веб-поиска честно говорит, что данные не проверены.
 
 ## Если что-то пошло не так
 
@@ -1161,30 +598,242 @@ README.md       # этот файл
 - **Ответ слишком длинный** — скажи «Короче».
 - **Непонятно** — скажи «Повтори» или «Подробнее».
 - **ИИ начал не с того вопроса** — просто назови нужный номер.
+- **Фильтр не находит вопросы** — скажи «Все уровни».
 
 ## Если хочешь править курс
 
-Файлы `IT-AI.txt` и папка `course/` генерируются сборщиком. Менять их вручную можно, но при следующей пересборке правки потеряются.
+`IT-AI.txt` и папка `course/` генерируются сборщиком. Источник истины — `_build/curriculum.json`. Менять сгенерированные файлы вручную можно, но при следующей пересборке правки потеряются.
 
-- Скрипт и новые вопросы: `_build/`
-- Памятка для ИИ-агента: `_build/AGENT.md`
-- Старые вопросы: `_build/source/`
-- Пересборка из корня проекта: `python3 _build/build.py`
+- Сборщик: `python3 _build/build.py` (безопасная сборка в промежуточный каталог).
+- Проверка без замены: `python3 _build/build.py --check`.
+- Реестр зависимостей: `_build/registry.csv`, `_build/DEPENDENCIES.md`.
+- Миграция старых номеров: `_build/MIGRATION.md`.
+- Исходные 734 вопроса: `_build/source/baseline-734.json`.
+- Памятка для ИИ-агента: `_build/AGENT.md`.
 
 ## Важно
 
 - `IT-AI.txt` и `course/` — генерируемые.
-- Исходный список старых вопросов лежит в `_build/source/`.
+- Исходный список старых вопросов сохранён в `_build/source/` и в контрольной копии.
 - `forcopy.txt` и `forsave.yml` — личные файлы, к курсу не относятся.
 """
-    (ROOT / "README.md").write_text(readme, encoding="utf-8")
 
-    print(f"OK: {total} {q_word}, {len(CHAPTERS)} {ch_word}")
-    for idx, chapter in enumerate(CHAPTERS, start=1):
-        first = chapter["items"][0][0]
-        last = chapter["items"][-1][0]
-        print(f"{idx:2d}. {chapter['title']}: {first}-{last} ({len(chapter['items'])})")
+
+def write_outputs(chapters, total, data):
+    check_date = data.get("check_date", "")
+    if TMP.exists():
+        shutil.rmtree(TMP)
+    (TMP / "course").mkdir(parents=True)
+
+    (TMP / "IT-AI.txt").write_text(build_it_ai(chapters, total, check_date), encoding="utf-8")
+    (TMP / "README.md").write_text(build_readme(chapters, total, check_date), encoding="utf-8")
+    for index, chapter, first, last in chapter_ranges(chapters):
+        text = build_chapter_file(index, chapter, chapters, total, check_date)
+        (TMP / "course" / chapter["file"]).write_text(text, encoding="utf-8")
+    (TMP / "course" / "00-Мастер-промпт.md").write_text(build_master_prompt(chapters, total, check_date), encoding="utf-8")
+    (TMP / "course" / "00-Роадмап.md").write_text(build_roadmap(chapters, total, check_date), encoding="utf-8")
+
+
+def validate_outputs(chapters, total):
+    it_ai = (TMP / "IT-AI.txt").read_text(encoding="utf-8")
+    questions = []
+    for line in it_ai.splitlines():
+        m = parse_question_line(line)
+        if m:
+            questions.append((int(m.group(1)), m.group(2), m.group(3)))
+    if len(questions) != total:
+        fail(f"в IT-AI.txt {len(questions)} вопросов вместо {total}")
+    if [q[0] for q in questions] != list(range(1, total + 1)):
+        fail("в IT-AI.txt нарушена непрерывность номеров")
+    if any(q[1] not in LEVELS for q in questions):
+        fail("в IT-AI.txt неверный уровень")
+    if len({q[2] for q in questions}) != len(questions):
+        fail("в IT-AI.txt есть точные дубли текстов вопросов")
+
+    expected_files = {chapter["file"] for chapter in chapters} | {"00-Мастер-промпт.md", "00-Роадмап.md"}
+    actual_files = {p.name for p in (TMP / "course").glob("*.md")}
+    if actual_files != expected_files:
+        fail(f"состав course/ не совпал: лишние {sorted(actual_files - expected_files)}, не хватает {sorted(expected_files - actual_files)}")
+
+    for index, chapter, first, last in chapter_ranges(chapters):
+        text = (TMP / "course" / chapter["file"]).read_text(encoding="utf-8")
+        parsed = []
+        for line in text.splitlines():
+            m = parse_question_line(line)
+            if m:
+                parsed.append(int(m.group(1)))
+        if parsed != list(range(first, last + 1)):
+            fail(f"{chapter['file']}: диапазон {first}–{last} не совпал с файлом")
+
+    readme = (TMP / "README.md").read_text(encoding="utf-8")
+    if f"1–{total}" not in readme:
+        fail("README.md не содержит сквозной диапазон")
+    for name in ("00-Мастер-промпт.md", "00-Роадмап.md"):
+        text = (TMP / "course" / name).read_text(encoding="utf-8")
+        if "{" in text or "}" in text:
+            fail(f"{name}: остались незаполненные фигурные скобки шаблона")
+
+
+def write_registry(chapters):
+    path = BUILD / "registry.csv"
+    with path.open("w", encoding="utf-8", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["new_number", "old_number", "chapter", "chapter_title", "level", "relation", "concepts", "requires", "note", "text"])
+        for chapter in chapters:
+            for q in chapter["questions"]:
+                old = ""
+                origin = q.get("origin", "")
+                if origin.startswith("old:") or origin.startswith("split:"):
+                    old = origin.split(":")[1]
+                w.writerow([
+                    q["number"], old, chapter["file"], chapter["title"], q["level"], q.get("relation", ""),
+                    "; ".join(q.get("concepts", [])), "; ".join(str(n) for n in q.get("requires", [])),
+                    q.get("note", ""), q["text"],
+                ])
+
+
+def write_migration(chapters, baseline):
+    old_level = {}
+    old_chapter = {}
+    for chapter in baseline["chapters"]:
+        for q in chapter["questions"]:
+            old_level[q["number"]] = q["level"]
+            old_chapter[q["number"]] = chapter["chapter"]
+
+    per_old = {}
+    for chapter in chapters:
+        for q in chapter["questions"]:
+            origin = q.get("origin", "")
+            if origin.startswith("old:") or origin.startswith("split:"):
+                per_old.setdefault(int(origin.split(":")[1]), []).append((chapter, q))
+
+    lines = ["# Миграция нумерации: редакция 1 (734) → редакция 2", ""]
+    lines.append(f"Исходный commit: `{baseline.get('source_commit', '')}`.")
+    lines.append("")
+    lines.append("Исходные тексты сохранены в `_build/source/baseline-734.json`. При разделении оригинала обе новые части получают новые номера, а исходная формулировка остаётся в baseline.")
+    lines.append("")
+    lines.append("| Старый № | Старая глава | Старый уровень | Новый № | Новая глава | Новый уровень | Статус |")
+    lines.append("|---|---|---|---|---|---|---|")
+    for old_n in range(1, EXPECTED_OLD + 1):
+        items = per_old.get(old_n, [])
+        nums = ", ".join(str(q["number"]) for _, q in items)
+        chapters_text = ", ".join(f"{chapters.index(ch) + 1} ({ch['file']})" for ch, _ in items)
+        levels = ", ".join(q["level"] for _, q in items)
+        statuses = {q.get("relation") for _, q in items}
+        if "split" in statuses:
+            status = "разделён"
+        elif "rewritten" in statuses:
+            status = "переформулирован"
+        elif "moved" in statuses:
+            status = "перенесён"
+        else:
+            status = "сохранён"
+        lines.append(f"| {old_n} | {old_chapter.get(old_n, '')} | {old_level.get(old_n, '')} | {nums} | {chapters_text} | {levels} | {status} |")
+    (BUILD / "MIGRATION.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def write_dependencies(chapters):
+    lines = ["# Карта зависимостей и линейный порядок", ""]
+    lines.append("Сгенерировано сборщиком. Каждая строгая зависимость указывает на более ранний номер; `build.py` падает при нарушении.")
+    lines.append("")
+    lines.append("## Главы и предпосылки")
+    lines.append("")
+    lines.append("| № | Глава | Вопросы | Опирается на главы |")
+    lines.append("|---|---|---|---|")
+    for index, chapter, first, last in chapter_ranges(chapters):
+        req = ", ".join(str(x) for x in chapter.get("requires_chapters", [])) or "—"
+        lines.append(f"| {index} | {chapter['title']} | {first}–{last} | {req} |")
+    lines.append("")
+    lines.append("## Ключевые цепочки глав")
+    lines.append("")
+    for title, refs in (
+        ("Компьютер → ОС → Linux → процессы", [2, 3, 4, 5]),
+        ("Виртуализация → контейнеры → OverlayFS", [8, 14]),
+        ("Сети → API → Python HTTP → LLM API", [6, 7, 9, 12, 37]),
+        ("AI/ML → нейросети → LLM", [28, 29, 30, 31, 36]),
+        ("RAG → оценка RAG", [39, 40, 38]),
+        ("Агенты → trajectory eval", [41, 42]),
+        ("GPU → распределённое обучение", [33, 34]),
+        ("Inference → PagedAttention → локальный GPU", [35, 45]),
+        ("MLOps lifecycle → production-контур", [49, 50]),
+    ):
+        nums = []
+        for ref in refs:
+            nums.append(chapters[ref - 1]["questions"][0]["number"])
+        lines.append(f"- **{title}:** " + " → ".join(f"глава {r} (№{n})" for r, n in zip(refs, nums)))
+    lines.append("")
+    lines.append("## Явные зависимости вопросов")
+    lines.append("")
+    explicit = []
+    for chapter in chapters:
+        for q in chapter["questions"]:
+            if q.get("requires"):
+                explicit.append(q)
+    if not explicit:
+        lines.append("Явных зависимостей нет; работают зависимости глав.")
+    else:
+        for q in explicit:
+            lines.append(f"- №{q['number']} `{q['key']}` → " + ", ".join(f"№{n}" for n in q["requires"]))
+    lines.append("")
+    (BUILD / "DEPENDENCIES.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def install_outputs(chapters):
+    # Манифест прошлой сборки: удаляем только то, что сами сгенерировали.
+    old_manifest = []
+    if MANIFEST.exists():
+        try:
+            old_manifest = json.loads(MANIFEST.read_text(encoding="utf-8")).get("course_files", [])
+        except json.JSONDecodeError:
+            old_manifest = []
+
+    new_files = [p.name for p in (TMP / "course").glob("*.md")]
+    for name in old_manifest:
+        if name not in new_files:
+            stale = OUT_DIR / name
+            if stale.exists() and stale.is_file():
+                stale.unlink()
+
+    OUT_DIR.mkdir(exist_ok=True)
+    for path in sorted((TMP / "course").glob("*.md")):
+        os.replace(path, OUT_DIR / path.name)
+    os.replace(TMP / "IT-AI.txt", ROOT / "IT-AI.txt")
+    os.replace(TMP / "README.md", ROOT / "README.md")
+
+    MANIFEST.write_text(json.dumps({"course_files": new_files}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    shutil.rmtree(TMP, ignore_errors=True)
+
+    # Не трогаем чужие .md, но предупреждаем.
+    known = set(new_files) | {"00-Мастер-промпт.md", "00-Роадмап.md"}
+    extra = sorted(p.name for p in OUT_DIR.glob("*.md") if p.name not in known)
+    if extra:
+        print("ПРЕДУПРЕЖДЕНИЕ: в course/ есть файлы, которые сборщик не создавал и не удалял:")
+        for name in extra:
+            print(f"  - {name}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Сборка курса IT & AI")
+    parser.add_argument("--check", action="store_true", help="только проверить, не заменять файлы")
+    args = parser.parse_args()
+
+    data, baseline, chapters, total = load_inputs()
+    resolve_old_texts(chapters, baseline)
+    validate_dependencies(chapters)
+    write_outputs(chapters, total, data)
+    validate_outputs(chapters, total)
+    if args.check:
+        shutil.rmtree(TMP, ignore_errors=True)
+        print(f"CHECK OK: {total} вопросов, {len(chapters)} глав; файлы не изменены")
+        return
+    write_registry(chapters)
+    write_migration(chapters, baseline)
+    write_dependencies(chapters)
+    install_outputs(chapters)
+    print(f"OK: {total} {plural_ru(total, 'вопрос', 'вопроса', 'вопросов')}, {len(chapters)} {plural_ru(len(chapters), 'глава', 'главы', 'глав')}")
+    for index, chapter, first, last in chapter_ranges(chapters):
+        print(f"{index:2d}. {chapter['title']}: {first}–{last} ({last - first + 1})")
 
 
 if __name__ == "__main__":
-    build()
+    main()

@@ -1,0 +1,12 @@
+=== build --check ===
+CHECK OK: 798 вопросов, 52 глав; файлы не изменены
+=== build ===
+OK: 798 вопросов, 52 главы
+=== check_rules ===
+PASS  README и мастер-промпт: 798 вопросов
+
+ИТОГО: 17/17 проверок пройдено
+=== idempotency ===
+IDEMPOTENT OK
+=== structure ===
+STRUCTURE OK: 798, 52 chapters, 734 migration rows, 798 registry rows
