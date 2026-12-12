@@ -5,17 +5,14 @@
 инструкции, а данные позволяют выполнить сценарии однозначно.
 Запуск: python3 _build/check_rules.py
 """
-import json
-import re
-from pathlib import Path
+import csv
 
-ROOT = Path(__file__).resolve().parent.parent
-BUILD = Path(__file__).resolve().parent
-CUR = json.loads((BUILD / "curriculum.json").read_text(encoding="utf-8"))
+from build import BASE_LEVEL, EDITION_21_TOTAL, ROOT, load_inputs
+
 MASTER = (ROOT / "course" / "00-Мастер-промпт.md").read_text(encoding="utf-8")
 README = (ROOT / "README.md").read_text(encoding="utf-8")
 
-chapters = CUR["chapters"]
+_, _, chapters, total = load_inputs()
 by_number = {}
 for chapter in chapters:
     for q in chapter["questions"]:
@@ -48,25 +45,29 @@ results.append(check("новый чат: старт только после фа
                      "Пришли файл главы" in MASTER and "не отвечай на вопросы" in MASTER.lower()))
 
 # 2. Старт с конкретного номера.
-q585 = locate(585)
-results.append(check("старт с номера 585: вопрос найден", q585 is not None and q585[1]["number"] == 585,
-                     q585[0]["file"] if q585 else ""))
-q100 = locate(100)
-results.append(check("номер 100 относится к другой главе", q100 is not None and q100[0]["file"] == "08-Виртуализация.md",
-                     q100[0]["file"] if q100 else ""))
+rag = chapters[38]
+example = rag["questions"][4]["number"]
+located = locate(example)
+results.append(check(f"старт с номера {example}: вопрос найден", located is not None and located[0] is rag,
+                     located[0]["file"] if located else ""))
+virtual = chapters[7]["questions"][0]["number"]
+located = locate(virtual)
+results.append(check(f"номер {virtual} относится к другой главе",
+                     located is not None and located[0]["file"] == "08-Виртуализация.md",
+                     located[0]["file"] if located else ""))
 
 # 3. «Дальше» внутри главы.
-nxt = next_question(585, {"БАЗА", "МЕХАНИЗМ", "УГЛУБЛЕНИЕ"})
-results.append(check("«Дальше»: 585 → 586", nxt is not None and nxt["number"] == 586,
+nxt = next_question(example, {"БАЗА", "МЕХАНИЗМ", "УГЛУБЛЕНИЕ"})
+results.append(check(f"«Дальше»: {example} → {example + 1}", nxt is not None and nxt["number"] == example + 1,
                      str(nxt["number"]) if nxt else "нет"))
 
 # 4. Фильтр БАЗА.
-base_next = next_question(585, {"БАЗА"})
+base_next = next_question(example, {"БАЗА"})
 results.append(check("фильтр БАЗА: следующий только БАЗА", base_next is not None and base_next["level"] == "БАЗА",
                      f"№{base_next['number']} [{base_next['level']}]" if base_next else "нет подходящих"))
 
 # 5. Несколько уровней.
-multi = next_question(585, {"МЕХАНИЗМ", "УГЛУБЛЕНИЕ"})
+multi = next_question(example, {"МЕХАНИЗМ", "УГЛУБЛЕНИЕ"})
 results.append(check("фильтр МЕХАНИЗМ+УГЛУБЛЕНИЕ", multi is not None and multi["level"] in {"МЕХАНИЗМ", "УГЛУБЛЕНИЕ"},
                      f"№{multi['number']} [{multi['level']}]" if multi else "нет"))
 
@@ -74,10 +75,11 @@ results.append(check("фильтр МЕХАНИЗМ+УГЛУБЛЕНИЕ", multi
 end = next_question(chapters[38]["questions"][-1]["number"], {"БАЗА", "МЕХАНИЗМ", "УГЛУБЛЕНИЕ"})
 results.append(check("конец главы 39: следующего в главе нет", end is None))
 
-# 7. Фильтр не находит вопросы: глава 23 без БАЗЫ.
-chapter23 = chapters[22]
-results.append(check("глава 23: БАЗА отсутствует, правило должно сказать «нет подходящих»",
-                     all(q["level"] != "БАЗА" for q in chapter23["questions"]) and "не подходит ни один" in MASTER))
+# 7. После последнего вопроса БАЗЫ следующая глава открывается вручную.
+base_last = max(q["number"] for q in rag["questions"] if q["level"] == BASE_LEVEL)
+results.append(check("после БАЗЫ глава предлагает следующий файл",
+                     next_question(base_last, {BASE_LEVEL}) is None
+                     and "назови следующий файл по порядку" in MASTER))
 
 # 8. «Пропустить» не означает «изучено».
 results.append(check("«Пропустить» не помечает освоение",
@@ -99,9 +101,9 @@ results.append(check("правило: не отслеживать прогрес
 results.append(check("без веб-поиска: современное утверждение помечается как непроверенное",
                      "не проверено" in MASTER or "непроверен" in MASTER))
 
-# 13. Артефакты необязательны.
-results.append(check("артефакты и проекты необязательны",
-                     "необязательные рекомендации" in MASTER and "не требуй" in MASTER))
+# 13. Объяснения остаются теоретическими.
+results.append(check("примеры проектов служат объяснению, артефакты не требуются",
+                     "для объяснения" in MASTER and "не требуй артефактов" in MASTER.lower()))
 
 # 14. Код только по разрешению.
 results.append(check("код только по разрешению", "только по разрешению" in MASTER and "С кодом" in MASTER))
@@ -111,7 +113,46 @@ results.append(check("один чат = мастер-промпт + один ф�
                      "один файл с блоком вопросов" in MASTER))
 
 # 16. README и мастер-промпт согласованы по числу.
-results.append(check("README и мастер-промпт: 798 вопросов", "798" in README and "798" in MASTER))
+display_range = f"1–{total}"
+results.append(check(f"README и мастер-промпт: {total} вопросов",
+                     display_range in README and display_range in MASTER))
+
+by_key = {q["key"]: q for _, q in by_number.values()}
+available_in_base = set()
+for _, q in by_number.values():
+    if q["level"] == BASE_LEVEL and available_in_base.issuperset(q["requires"]):
+        available_in_base.add(q["number"])
+results.append(check("все главы начинаются с БАЗЫ; базовый маршрут обходится без старших уровней",
+                     all(ch["questions"][0]["level"] == BASE_LEVEL for ch in chapters)
+                     and available_in_base == {
+                         n for n, (_, q) in by_number.items() if q["level"] == BASE_LEVEL
+                     },
+                     f"{len(available_in_base)} вопросов"))
+parallelism = by_key["AI21-PARALLELISM"]
+architecture_file = (ROOT / "course" / chapters[31]["file"]).read_text(encoding="utf-8")
+results.append(check("опорный ответ об обучении и генерации попадает в файл главы",
+                     f"**Опорный ответ:** {parallelism['answer_core']}" in architecture_file))
+for current, following in zip(chapters, chapters[1:]):
+    chapter_text = (ROOT / "course" / current["file"]).read_text(encoding="utf-8")
+    expected_file = f"По порядку курса дальше: `{following['file']}`."
+    if expected_file not in chapter_text:
+        results.append(check("переход между главами", False, current["file"]))
+        break
+else:
+    results.append(check("все 51 переход между главами ссылаются на следующий файл", True))
+
+migration = (ROOT / "_build" / "MIGRATION.md").read_text(encoding="utf-8")
+edition_21 = [q for q in by_key.values() if "edition_21_number" in q]
+results.append(check("все прежние номера 2.1 сопоставлены с текущими ID",
+                     len(edition_21) == EDITION_21_TOTAL and all(
+                         f"| {q['edition_21_number']} | {q['number']} | `{q['key']}` |" in migration
+                         for q in edition_21
+                     )))
+with (ROOT / "_build" / "registry.csv").open(encoding="utf-8", newline="") as entries:
+    registry = list(csv.DictReader(entries))
+results.append(check("реестр содержит текущий номер и постоянный ID каждого вопроса",
+                     [(int(row["new_number"]), row["question_id"]) for row in registry]
+                     == [(n, q["key"]) for n, (_, q) in by_number.items()]))
 
 failures = results.count(False)
 print(f"\nИТОГО: {len(results) - failures}/{len(results)} проверок пройдено")
